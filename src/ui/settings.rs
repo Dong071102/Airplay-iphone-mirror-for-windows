@@ -26,6 +26,56 @@ pub struct UiActions {
     pub open_windows_bluetooth: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct HudToast {
+    pub kind: ToastKind,
+    pub title: String,
+    pub subtitle: Option<String>,
+    /// Optional 0.0..=1.0 meter bar (e.g. zoom level indicator)
+    pub progress: Option<f32>,
+    /// 0.0..=1.0 opacity multiplier for smooth fade-out
+    pub alpha: f32,
+}
+
+impl HudToast {
+    pub fn info(title: impl Into<String>, subtitle: Option<String>, progress: Option<f32>) -> Self {
+        Self {
+            kind: ToastKind::Info,
+            title: title.into(),
+            subtitle,
+            progress,
+            alpha: 1.0,
+        }
+    }
+
+    pub fn warning(title: impl Into<String>, subtitle: Option<String>) -> Self {
+        Self {
+            kind: ToastKind::Warning,
+            title: title.into(),
+            subtitle,
+            progress: None,
+            alpha: 1.0,
+        }
+    }
+
+    pub fn error(title: impl Into<String>, subtitle: Option<String>) -> Self {
+        Self {
+            kind: ToastKind::Error,
+            title: title.into(),
+            subtitle,
+            progress: None,
+            alpha: 1.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StreamStats {
     pub connected: bool,
@@ -37,7 +87,7 @@ pub struct StreamStats {
     pub ble_device_names: String,
     pub cursor_captured: bool,
     pub is_fullscreen: bool,
-    pub control_toast: Option<String>,
+    pub control_toast: Option<HudToast>,
 }
 
 pub struct SettingsUi {
@@ -122,18 +172,22 @@ impl SettingsUi {
             self.draw_standby_screen_content(ctx, cfg, stats, shell, &mut actions);
         }
 
-        // 2. Subtle control-mode pill when cursor is locked (constrained strictly inside device screen!)
+        // 2. Refined macOS-style floating HUD pills (centered at top of screen/monitor)
+        let hud_center_top = if stats.is_fullscreen {
+            Pos2::new(ctx.screen_rect().center().x, 20.0)
+        } else {
+            Pos2::new(
+                shell.screen_rect[0] + shell.screen_rect[2] * 0.5,
+                shell.screen_rect[1] + 12.0,
+            )
+        };
+        let hud_max_w = if stats.is_fullscreen {
+            460.0
+        } else {
+            (shell.screen_rect[2] - 24.0).max(200.0)
+        };
+
         if stats.cursor_captured {
-            let anchor_pos = if stats.is_fullscreen {
-                Pos2::new(16.0, 16.0)
-            } else {
-                Pos2::new(shell.screen_rect[0] + 10.0, shell.screen_rect[1] + 10.0)
-            };
-            let max_badge_w = if stats.is_fullscreen {
-                540.0
-            } else {
-                (shell.screen_rect[2] - 20.0).max(180.0)
-            };
             let target_dev = if stats.ble_device_names.is_empty() {
                 "Bluetooth HID"
             } else {
@@ -143,56 +197,39 @@ impl SettingsUi {
                 shell.profile,
                 DeviceProfile::IphonePortrait | DeviceProfile::IphoneLandscape
             );
-            let badge_label = if is_iphone {
-                format!("● Đang điều khiển [{target_dev}] · Esc thoát · F2 phím ảo")
+            let hint = if is_iphone {
+                "Esc thoát · F2 phím ảo"
             } else {
-                format!("● Đang điều khiển [{target_dev}] · Ctrl+G / Esc thoát · F2 phím ảo")
+                "Ctrl+G / Esc thoát · F2 phím ảo"
             };
-            egui::Area::new(Id::new("capture_badge"))
-                .fixed_pos(anchor_pos)
-                .show(ctx, |ui| {
-                    Frame::none()
-                        .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 224))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(59, 130, 246)))
-                        .rounding(Rounding::same(12.0))
-                        .inner_margin(Margin::symmetric(10.0, 5.0))
-                        .show(ui, |ui| {
-                            ui.set_max_width(max_badge_w - 22.0);
-                            ui.label(
-                                RichText::new(badge_label)
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(147, 197, 253)),
-                            );
-                        });
-                });
-        } else if let Some(toast_msg) = &stats.control_toast {
-            let anchor_pos = if stats.is_fullscreen {
-                Pos2::new(16.0, 16.0)
-            } else {
-                Pos2::new(shell.screen_rect[0] + 10.0, shell.screen_rect[1] + 12.0)
+            draw_hud_pill(
+                ctx,
+                Id::new("capture_badge"),
+                hud_center_top,
+                hud_max_w,
+                Color32::from_rgb(52, 211, 153),
+                &format!("Đang điều khiển · {target_dev}"),
+                Some(hint),
+                None,
+                1.0,
+            );
+        } else if let Some(toast) = &stats.control_toast {
+            let dot_color = match toast.kind {
+                ToastKind::Info => Color32::from_rgb(226, 232, 240),
+                ToastKind::Warning => Color32::from_rgb(245, 158, 11),
+                ToastKind::Error => Color32::from_rgb(248, 113, 113),
             };
-            let max_toast_w = if stats.is_fullscreen {
-                520.0
-            } else {
-                (shell.screen_rect[2] - 20.0).max(240.0)
-            };
-            egui::Area::new(Id::new("control_toast_badge"))
-                .fixed_pos(anchor_pos)
-                .show(ctx, |ui| {
-                    Frame::none()
-                        .fill(Color32::from_rgba_unmultiplied(28, 22, 14, 238))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
-                        .rounding(Rounding::same(12.0))
-                        .inner_margin(Margin::symmetric(12.0, 7.0))
-                        .show(ui, |ui| {
-                            ui.set_max_width(max_toast_w);
-                            ui.label(
-                                RichText::new(toast_msg)
-                                    .size(11.5)
-                                    .color(Color32::from_rgb(253, 224, 71)),
-                            );
-                        });
-                });
+            draw_hud_pill(
+                ctx,
+                Id::new("control_toast_badge"),
+                hud_center_top,
+                hud_max_w,
+                dot_color,
+                &toast.title,
+                toast.subtitle.as_deref(),
+                toast.progress,
+                toast.alpha,
+            );
         }
 
         // 3. Detached Floating Right Action Bar (outside the device bezel over transparent desktop!)
@@ -689,4 +726,97 @@ fn sidebar_btn(
         btn = btn.fill(Color32::from_rgb(37, 99, 235));
     }
     ui.add_sized([32.0, 28.0], btn)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hud_pill(
+    ctx: &Context,
+    id: Id,
+    center_top: Pos2,
+    max_width: f32,
+    dot_color: Color32,
+    title: &str,
+    subtitle: Option<&str>,
+    progress: Option<f32>,
+    alpha: f32,
+) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.01 {
+        return;
+    }
+    let scale_a = |c: Color32| -> Color32 {
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), ((c.a() as f32) * a).round() as u8)
+    };
+
+    let bg = scale_a(Color32::from_rgba_unmultiplied(14, 16, 22, 232));
+    let border = scale_a(Color32::from_rgba_unmultiplied(255, 255, 255, 30));
+    let title_col = scale_a(Color32::from_rgb(244, 247, 252));
+    let sub_col = scale_a(Color32::from_rgb(156, 166, 184));
+    let dot_col = scale_a(dot_color);
+    let shadow_col = scale_a(Color32::from_rgba_unmultiplied(0, 0, 0, 120));
+    let rounding = if subtitle.is_some() { 14.0 } else { 99.0 };
+
+    egui::Area::new(id)
+        .pivot(Align2::CENTER_TOP)
+        .fixed_pos(center_top)
+        .interactable(false)
+        .show(ctx, |ui| {
+            Frame::none()
+                .fill(bg)
+                .stroke(Stroke::new(1.0_f32, border))
+                .rounding(Rounding::same(rounding))
+                .shadow(egui::epaint::Shadow {
+                    offset: Vec2::new(0.0, 6.0),
+                    blur: 18.0,
+                    spread: 0.0,
+                    color: shadow_col,
+                })
+                .inner_margin(Margin::symmetric(14.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_max_width((max_width - 28.0).max(160.0));
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(7.0, 14.0), Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 3.2, dot_col);
+
+                            ui.label(RichText::new(title).size(12.2).strong().color(title_col));
+
+                            if let Some(p) = progress {
+                                let (bar_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(64.0, 14.0), Sense::hover());
+                                let track = egui::Rect::from_center_size(
+                                    bar_rect.center(),
+                                    Vec2::new(64.0, 3.5),
+                                );
+                                ui.painter().rect_filled(
+                                    track,
+                                    Rounding::same(2.0),
+                                    scale_a(Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                                );
+                                let fill_w = (track.width() * p.clamp(0.0, 1.0)).max(3.5);
+                                let fill_rect = egui::Rect::from_min_size(
+                                    track.min,
+                                    Vec2::new(fill_w, track.height()),
+                                );
+                                ui.painter().rect_filled(
+                                    fill_rect,
+                                    Rounding::same(2.0),
+                                    scale_a(Color32::from_rgb(241, 245, 249)),
+                                );
+                            }
+                        });
+
+                        if let Some(sub) = subtitle {
+                            ui.horizontal(|ui| {
+                                ui.add_space(15.0);
+                                ui.label(RichText::new(sub).size(11.0).color(sub_col));
+                            });
+                        }
+                    });
+                });
+        });
 }

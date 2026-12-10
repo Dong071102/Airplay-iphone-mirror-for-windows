@@ -19,7 +19,7 @@ use crate::discovery::AirPlayDiscovery;
 use crate::protocol::rtsp::{run_rtsp_server, MediaHooks, StreamKeys};
 use crate::ui::egui_d3d11::EguiD3D11Painter;
 use crate::ui::layout::DeviceShellLayout;
-use crate::ui::settings::{SettingsUi, StreamStats};
+use crate::ui::settings::{HudToast, SettingsUi, StreamStats};
 use crate::video::decoder::{DecodedGpuFrame, HardwareVideoDecoder};
 use crate::video::receiver::{run_video_receiver, VideoPacket};
 use crate::video::renderer::D3D11Renderer;
@@ -330,9 +330,12 @@ impl AirPlayApp {
         }
     }
 
-    fn show_toast(&mut self, msg: impl Into<String>) {
-        self.stats.control_toast = Some(msg.into());
-        self.toast_until = Some(Instant::now() + Duration::from_millis(4500));
+    fn show_warning_toast(&mut self, title: impl Into<String>, subtitle: Option<&str>) {
+        self.stats.control_toast = Some(HudToast::warning(
+            title,
+            subtitle.map(ToString::to_string),
+        ));
+        self.toast_until = Some(Instant::now() + Duration::from_millis(3800));
         self.needs_redraw = true;
     }
 
@@ -342,8 +345,12 @@ impl AirPlayApp {
         self.panning_zoom = false;
         self.last_pan_pos = None;
         if show_feedback {
-            self.stats.control_toast = Some("🔍 Thu phóng: 100% (Gốc)".to_string());
-            self.toast_until = Some(Instant::now() + Duration::from_millis(1400));
+            self.stats.control_toast = Some(HudToast::info(
+                "100%",
+                Some("Tỷ lệ gốc".to_string()),
+                Some(0.0),
+            ));
+            self.toast_until = Some(Instant::now() + Duration::from_millis(1200));
         }
         self.needs_redraw = true;
     }
@@ -372,14 +379,21 @@ impl AirPlayApp {
             self.fullscreen_pan = [0.0, 0.0];
             self.panning_zoom = false;
             self.last_pan_pos = None;
-            self.stats.control_toast = Some("🔍 Thu phóng: 100% (Gốc)".to_string());
+            self.stats.control_toast = Some(HudToast::info(
+                "100%",
+                Some("Tỷ lệ gốc".to_string()),
+                Some(0.0),
+            ));
         } else {
-            self.stats.control_toast = Some(format!(
-                "🔍 Thu phóng: {:.0}% · Kéo chuột để di chuyển · Ctrl+0 đặt lại",
-                new_zoom * 100.0
+            let pct = (new_zoom * 100.0).round() as u32;
+            let progress = ((new_zoom - 1.0) / 3.0).clamp(0.0, 1.0);
+            self.stats.control_toast = Some(HudToast::info(
+                format!("{pct}%"),
+                Some("Kéo để di chuyển · Ctrl+0 đặt lại".to_string()),
+                Some(progress),
             ));
         }
-        self.toast_until = Some(Instant::now() + Duration::from_millis(1600));
+        self.toast_until = Some(Instant::now() + Duration::from_millis(1500));
         self.needs_redraw = true;
     }
 
@@ -436,8 +450,9 @@ impl AirPlayApp {
 
         if captured {
             if self.ble_hid.connected_count() == 0 {
-                self.show_toast(
-                    "⚠ Chưa ghép đôi Bluetooth HID! Vào Cài đặt → Bluetooth trên iPad/iPhone chọn tên PC trước khi nhấn Ctrl+G.",
+                self.show_warning_toast(
+                    "Chưa kết nối Bluetooth HID",
+                    Some("Ghép đôi PC trong Cài đặt Bluetooth trên iPhone/iPad trước khi nhấn Ctrl+G"),
                 );
                 if !self.settings_ui.open {
                     self.settings_ui.open = true;
@@ -487,14 +502,25 @@ impl AirPlayApp {
 
         if let Ok(mut err_guard) = self.startup_error.lock() {
             if let Some(msg) = err_guard.take() {
-                self.stats.control_toast = Some(msg);
+                self.stats.control_toast = Some(HudToast::error("Lỗi khởi động", Some(msg)));
                 self.toast_until = None; // Keep visible until closed!
             }
         }
         if let Some(deadline) = self.toast_until {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 self.stats.control_toast = None;
                 self.toast_until = None;
+            } else {
+                let rem = deadline.saturating_duration_since(now).as_secs_f32();
+                if let Some(toast) = self.stats.control_toast.as_mut() {
+                    toast.alpha = if rem < 0.28 {
+                        let t = (rem / 0.28).clamp(0.0, 1.0);
+                        t * t * (3.0 - 2.0 * t)
+                    } else {
+                        1.0
+                    };
+                }
             }
         }
 
@@ -644,28 +670,40 @@ impl AirPlayApp {
         }
         if actions.trigger_ios_home {
             if self.ble_hid.connected_count() == 0 {
-                self.show_toast("⚠ Chưa ghép đôi Bluetooth HID trên iPad/iPhone!");
+                self.show_warning_toast(
+                    "Chưa kết nối Bluetooth HID",
+                    Some("Ghép đôi iPhone/iPad trong Cài đặt Bluetooth Windows"),
+                );
             } else {
                 self.ble_hid.tap_consumer(CONSUMER_HOME);
             }
         }
         if actions.trigger_ios_spotlight {
             if self.ble_hid.connected_count() == 0 {
-                self.show_toast("⚠ Chưa ghép đôi Bluetooth HID trên iPad/iPhone!");
+                self.show_warning_toast(
+                    "Chưa kết nối Bluetooth HID",
+                    Some("Ghép đôi iPhone/iPad trong Cài đặt Bluetooth Windows"),
+                );
             } else {
                 self.ble_hid.tap_consumer(CONSUMER_SPOTLIGHT);
             }
         }
         if actions.trigger_ios_app_switcher {
             if self.ble_hid.connected_count() == 0 {
-                self.show_toast("⚠ Chưa ghép đôi Bluetooth HID trên iPad/iPhone!");
+                self.show_warning_toast(
+                    "Chưa kết nối Bluetooth HID",
+                    Some("Ghép đôi iPhone/iPad trong Cài đặt Bluetooth Windows"),
+                );
             } else {
                 self.ble_hid.tap_shortcut(MOD_LGUI, 0x2B);
             }
         }
         if actions.trigger_ios_keyboard {
             if self.ble_hid.connected_count() == 0 {
-                self.show_toast("⚠ Chưa ghép đôi Bluetooth HID trên iPad/iPhone!");
+                self.show_warning_toast(
+                    "Chưa kết nối Bluetooth HID",
+                    Some("Ghép đôi iPhone/iPad trong Cài đặt Bluetooth Windows"),
+                );
             } else {
                 self.ble_hid.tap_consumer(CONSUMER_KEYBOARD_TOGGLE);
             }
@@ -1105,7 +1143,10 @@ impl ApplicationHandler for AirPlayApp {
                     }
                     if matches!(logical_key, Key::Named(NamedKey::F2)) {
                         if self.ble_hid.connected_count() == 0 {
-                            self.show_toast("⚠ Chưa ghép đôi Bluetooth HID trên iPad/iPhone!");
+                            self.show_warning_toast(
+                                "Chưa kết nối Bluetooth HID",
+                                Some("Ghép đôi iPhone/iPad trong Cài đặt Bluetooth Windows"),
+                            );
                         } else {
                             self.ble_hid.tap_consumer(CONSUMER_KEYBOARD_TOGGLE);
                         }
@@ -1266,9 +1307,14 @@ impl ApplicationHandler for AirPlayApp {
         {
             self.needs_redraw = true;
         }
+        let mut fade_animating = false;
         if let Some(deadline) = self.toast_until {
-            if Instant::now() >= deadline {
+            let now = Instant::now();
+            if now >= deadline {
                 self.needs_redraw = true;
+            } else if deadline.saturating_duration_since(now).as_secs_f32() < 0.28 {
+                self.needs_redraw = true;
+                fade_animating = true;
             }
         }
         if let Ok(g) = self.startup_error.lock() {
@@ -1286,8 +1332,9 @@ impl ApplicationHandler for AirPlayApp {
 
         // Event-driven low-latency sleep: keeps the Win32 message pump 100% free for 1000Hz WM_INPUT
         // and EventLoopProxy NVDEC frame wakeups instead of blocking inside VSync!
+        let wait_ms = if fade_animating { 16 } else { 200 };
         event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(200),
+            Instant::now() + Duration::from_millis(wait_ms),
         ));
     }
 }

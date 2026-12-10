@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.0.5 (2026-12-10)
+- **Thiết kế lại hệ thống thông báo HUD**: Chuyển toàn bộ thông báo (thu phóng, trạng thái điều khiển, cảnh báo Bluetooth, lỗi hệ thống) sang dạng viên thuốc kính tối (frosted obsidian pill) căn giữa phía trên theo phong cách macOS/iPadOS, bỏ emoji thô, thay bằng chấm trạng thái vector + thanh đo mức zoom + hiệu ứng mờ dần mượt mà (`smoothstep` 60fps) và không chắn thao tác chuột (`interactable(false)`).
+
 ## v1.0.4 (2026-12-10)
 - **Zoom 2 chiều khi Fullscreen**: Phóng to (`Touchpad 2 ngón` / `Ctrl + Scroll` / `Ctrl + =`) mở rộng đồng đều cả chiều ngang lẫn chiều dọc tràn dần ra vùng viền đen cho tới khi phủ kín màn hình, giữ nguyên tỷ lệ gốc không bị cắt hẹp.
 - **Pan 1:1 & nhận diện vùng trống chính xác**: Tốc độ kéo chuột và giới hạn pan tính theo kích thước hiển thị thực sau khi phóng to; nhấp đúp vùng trống ngoài phần hình đã zoom vẫn thu nhỏ về cửa sổ nổi.
