@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use ctr::cipher::{KeyIvInit, StreamCipher};
 use sha2::{Digest, Sha512};
 use std::sync::mpsc::SyncSender;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -130,12 +130,13 @@ pub async fn run_video_receiver(
             return;
         }
     };
-    let Ok((mut stream, peer)) = accept_res else {
+    let Ok((raw_stream, peer)) = accept_res else {
         let _ = tx.send(VideoPacket::Disconnected { session_id });
         return;
     };
-    let _ = stream.set_nodelay(true);
-    configure_tcp_keepalive(&stream);
+    let _ = raw_stream.set_nodelay(true);
+    configure_tcp_keepalive(&raw_stream);
+    let mut stream = BufReader::with_capacity(256 * 1024, raw_stream);
 
     info!(
         session_id,

@@ -130,10 +130,10 @@ impl DeviceShellLayout {
 
         let mut total_h = chassis_y + chassis_h + shadow_pad;
         if show_sidebar {
-            total_h = total_h.max(465.0);
+            total_h = total_h.max(518.0);
         }
         if settings_open {
-            total_h = total_h.max(545.0);
+            total_h = total_h.max(590.0);
         }
 
         Self {

@@ -67,19 +67,54 @@ pub fn configure_tcp_keepalive(stream: &TcpStream) {
     let _ = sock.set_tcp_keepalive(&ka);
 }
 
+/// Thread-safe handle allowing the UI to immediately terminate the active AirPlay mirroring session
+/// so a different iPhone/iPad can connect cleanly.
+#[derive(Clone)]
+pub struct RtspControl {
+    session_counter: Arc<AtomicU64>,
+    active_session_tx: Arc<watch::Sender<u64>>,
+    hooks: Arc<dyn MediaHooks>,
+}
+
+impl RtspControl {
+    pub fn new(hooks: Arc<dyn MediaHooks>) -> Self {
+        let (tx, _) = watch::channel::<u64>(0);
+        Self {
+            session_counter: Arc::new(AtomicU64::new(0)),
+            active_session_tx: Arc::new(tx),
+            hooks,
+        }
+    }
+
+    /// Preempts and cleanly tears down any active RTSP + Video + Audio + Timing/Event session.
+    pub fn disconnect_active_session(&self) {
+        let prev_id = *self.active_session_tx.borrow();
+        let next_id = self.session_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.active_session_tx.send(next_id);
+        if prev_id > 0 {
+            info!(
+                session_id = prev_id,
+                "Disconnecting active AirPlay session by user request"
+            );
+            self.hooks.on_teardown(prev_id);
+        }
+    }
+}
+
 /// Runs the AirPlay RTSP/HTTP control server on `0.0.0.0:<rtsp_port>`.
 pub async fn run_rtsp_server(
     cfg: Arc<RwLock<AppConfig>>,
     signing_key: SigningKey,
-    hooks: Arc<dyn MediaHooks>,
+    control: RtspControl,
 ) -> Result<()> {
     let port = cfg.read().await.rtsp_port;
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     info!(port, "AirPlay RTSP control server listening");
 
-    let session_counter = Arc::new(AtomicU64::new(0));
-    let (active_session_tx, active_session_rx) = watch::channel::<u64>(0);
-    let active_session_tx = Arc::new(active_session_tx);
+    let session_counter = control.session_counter.clone();
+    let active_session_tx = control.active_session_tx.clone();
+    let active_session_rx = active_session_tx.subscribe();
+    let hooks = control.hooks.clone();
 
     loop {
         let (stream, peer) = listener.accept().await?;

@@ -1,6 +1,6 @@
 [package]
 name = "airplay-win"
-version = "1.0.5"
+version = "2.0.3"
 edition = "2021"
 description = "Ultra-low-latency AirPlay Screen Mirroring receiver for Windows (D3D11 NVDEC + WASAPI + egui)"
 

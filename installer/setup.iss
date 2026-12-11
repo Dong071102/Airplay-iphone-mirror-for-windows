@@ -1,6 +1,6 @@
 ; Inno Setup 6 Installer Script for AirPlay Mirroring (Windows 11 x64)
 #define MyAppName "AirPlay Mirroring"
-#define MyAppVersion "1.0.5"
+#define MyAppVersion "2.0.3"
 #define MyAppPublisher "AirPlay Mirroring"
 #define MyAppExeName "airplay-win.exe"
 

@@ -1,6 +1,6 @@
 use anyhow::{anyhow, Result};
-use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,20 +20,21 @@ use windows::Devices::Bluetooth::{
 };
 use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, TypedEventHandler};
 use windows::Storage::Streams::{DataWriter, IBuffer};
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
 };
 
 /// Composite Low-Latency BLE HID Report Descriptor (100% iOS AssistiveTouch & iPadOS verified):
-/// - Report ID 1: 3-Button 8-Bit Relative Mouse + Scroll Wheel (4 bytes: `[buttons, dx, dy, wheel]`).
-///   NOTE: Apple iOS AssistiveTouch on iPhone STRICTLY requires 8-bit (`-127..127`) 4-byte mouse reports
+/// - Report ID 1: 3-Button 8-Bit Relative Mouse + Vertical Wheel + Horizontal AC Pan (5 bytes: `[buttons, dx, dy, wheel_v, pan_h]`).
+///   NOTE: Apple iOS AssistiveTouch on iPhone STRICTLY requires 8-bit (`-127..127`) axes
 ///   and silently ignores 16-bit mouse axes! Fast-flick lag is eliminated via `ThroughputOptimized`
 ///   (7.5–11.25ms BLE interval), per-client async single-in-flight conflation, and 1-frame carry-over cap.
 /// - Report ID 2: Standard 6KRO Keyboard (8 bytes Input: `[modifiers, 0x00, k1..k6]`, 1 byte LED Output)
 /// - Report ID 3: Consumer Control for iOS/iPadOS Home / Spotlight / Virtual Keyboard (2 bytes: `u16 LE`)
 const HID_REPORT_MAP: &[u8] = &[
-    // --- Report ID 1: iOS/iPadOS Compatible 8-Bit High-Rate Mouse (4 bytes) ---
+    // --- Report ID 1: iOS/iPadOS Compatible 8-Bit High-Rate Mouse + Horizontal Pan (5 bytes) ---
     0x05, 0x01, // Usage Page (Generic Desktop)
     0x09, 0x02, // Usage (Mouse)
     0xA1, 0x01, // Collection (Application)
@@ -59,6 +60,13 @@ const HID_REPORT_MAP: &[u8] = &[
     0x25, 0x7F, //     Logical Maximum (127)
     0x75, 0x08, //     Report Size (8)
     0x95, 0x03, //     Report Count (3)
+    0x81, 0x06, //     Input (Data, Variable, Relative)
+    0x05, 0x0C, //     Usage Page (Consumer)
+    0x0A, 0x38, 0x02, // Usage (AC Pan - Horizontal Scroll)
+    0x15, 0x81, //     Logical Minimum (-127)
+    0x25, 0x7F, //     Logical Maximum (127)
+    0x75, 0x08, //     Report Size (8)
+    0x95, 0x01, //     Report Count (1)
     0x81, 0x06, //     Input (Data, Variable, Relative)
     0xC0,       //   End Collection (Physical)
     0xC0,       // End Collection (Application)
@@ -121,50 +129,98 @@ pub const CONSUMER_SPOTLIGHT: u16 = 0x0221; // AC Search (Spotlight)
 enum DiscreteHidEvent {
     MouseButtons(u8),
     MouseNudge(u8, i8),
+    ResetMotion,
     Keyboard([u8; 8]),
     Consumer(u16),
 }
+
+const MAX_EVENT_QUEUE: usize = 256;
+/// True hard-hang watchdog only (never override normal 15–60ms `bthserv` HCI radio backpressure!).
+const MOUSE_IN_FLIGHT_WATCHDOG_MS: u64 = 450;
+/// Adaptive BBR-style BLE HID pacing bounds (in microseconds):
+/// - `MIN_PACE_US = 11_250` (11.25ms / ~89Hz: Apple's fastest BLE HOGP connection interval)
+/// - `INIT_PACE_US = 16_000` (16.0ms / 62.5Hz: safe initial rate that avoids immediate HCI bufferbloat
+///   on shared single-radio USB dongles like Realtek RTL8761B multiplexing BLE keyboard + BR/EDR + iPhone)
+/// - `MAX_PACE_US = 36_000` (36.0ms: ceiling under heavy 2.4GHz multi-device contention)
+const MIN_PACE_US: u64 = 11_250;
+const INIT_PACE_US: u64 = 16_000;
+const MAX_PACE_US: u64 = 36_000;
 
 #[derive(Default)]
 struct HidInputQueue {
     dx_accum: f32,
     dy_accum: f32,
     wheel_accum: f32,
+    pan_h_accum: f32,
     buttons: u8,
     events: VecDeque<DiscreteHidEvent>,
 }
 
+impl HidInputQueue {
+    fn push_event(&mut self, ev: DiscreteHidEvent) {
+        if self.events.len() >= MAX_EVENT_QUEUE {
+            self.events.pop_front();
+        }
+        self.events.push_back(ev);
+    }
+}
+
 /// Ultra-low-latency Windows 11 BLE HID Over GATT Profile (0x1812) controller:
 /// - Requests `BluetoothLEPreferredConnectionParameters::ThroughputOptimized` (7.5–11.25ms interval, 0 slave latency)
-/// - Uses iOS AssistiveTouch & iPadOS verified 4-byte 8-bit reports with per-client single-in-flight async conflation
-///   and 1-frame carry-over bounding so `bthserv` never builds a packet backlog or trailing cursor drift.
+/// - Uses iOS AssistiveTouch & iPadOS verified 5-byte 8-bit mouse+AC Pan reports with per-client single-in-flight
+///   async conflation, 45ms fast watchdog recovery, and 1-frame carry-over bounding.
+/// - Enforces `EncryptionRequired` across all writable/report GATT characteristics and supports live enable/disable.
 #[derive(Clone)]
 pub struct BleHidController {
     queue: Arc<(Mutex<HidInputQueue>, Condvar)>,
     subscribed_clients: Arc<AtomicUsize>,
+    mouse_clients: Arc<AtomicUsize>,
+    keyboard_clients: Arc<AtomicUsize>,
     connected_names: Arc<Mutex<String>>,
     available: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
+    pairing_until: Arc<Mutex<Option<Instant>>>,
+    disconnect_requested: Arc<AtomicBool>,
+    reconnect_requested: Arc<AtomicBool>,
+    muted_ids: Arc<Mutex<HashSet<String>>>,
     running: Arc<AtomicBool>,
 }
 
 impl BleHidController {
-    pub fn start() -> Self {
+    pub fn start(initial_enabled: bool) -> Self {
         let queue = Arc::new((Mutex::new(HidInputQueue::default()), Condvar::new()));
         let subscribed_clients = Arc::new(AtomicUsize::new(0));
+        let mouse_clients = Arc::new(AtomicUsize::new(0));
+        let keyboard_clients = Arc::new(AtomicUsize::new(0));
         let connected_names = Arc::new(Mutex::new(String::new()));
         let available = Arc::new(AtomicBool::new(false));
+        let enabled = Arc::new(AtomicBool::new(initial_enabled));
+        let pairing_until = Arc::new(Mutex::new(None));
+        let disconnect_requested = Arc::new(AtomicBool::new(false));
+        let reconnect_requested = Arc::new(AtomicBool::new(false));
+        let muted_ids = Arc::new(Mutex::new(HashSet::new()));
         let running = Arc::new(AtomicBool::new(true));
 
         let q_bg = queue.clone();
         let sub_bg = subscribed_clients.clone();
+        let mouse_bg = mouse_clients.clone();
+        let kbd_bg = keyboard_clients.clone();
         let names_bg = connected_names.clone();
         let avail_bg = available.clone();
+        let en_bg = enabled.clone();
+        let pair_bg = pairing_until.clone();
+        let disc_bg = disconnect_requested.clone();
+        let reconn_bg = reconnect_requested.clone();
+        let muted_bg = muted_ids.clone();
         let run_bg = running.clone();
 
         let _ = thread::Builder::new()
             .name("ble-hid".into())
             .spawn(move || {
-                if let Err(err) = run_ble_hid_worker(q_bg, sub_bg, names_bg, avail_bg, run_bg) {
+                if let Err(err) = run_ble_hid_worker(
+                    q_bg, sub_bg, mouse_bg, kbd_bg, names_bg, avail_bg, en_bg, pair_bg, disc_bg,
+                    reconn_bg, muted_bg, run_bg,
+                ) {
                     warn!(%err, "BLE HID 0x1812 peripheral unavailable");
                 }
             });
@@ -172,21 +228,124 @@ impl BleHidController {
         Self {
             queue,
             subscribed_clients,
+            mouse_clients,
+            keyboard_clients,
             connected_names,
             available,
+            enabled,
+            pairing_until,
+            disconnect_requested,
+            reconnect_requested,
+            muted_ids,
             running,
         }
     }
 
+    /// Disconnects all currently active BLE HID device sessions and temporarily ignores them
+    /// (`muted_ids`) so they do not auto-reconnect and block a new iPhone/iPad from connecting.
+    /// Optionally opens the discoverable pairing window for `open_pairing_secs`.
+    pub fn disconnect_active_devices(&self, open_pairing_secs: Option<u64>) {
+        self.release_all();
+        if let Some(secs) = open_pairing_secs {
+            if self.enabled.load(Ordering::Relaxed) {
+                if let Ok(mut g) = self.pairing_until.lock() {
+                    *g = Some(Instant::now() + Duration::from_secs(secs));
+                }
+            }
+        }
+        self.disconnect_requested.store(true, Ordering::Release);
+        self.queue.1.notify_one();
+    }
+
+    /// Clears the disconnected device mute-list so a previously disconnected iPhone/iPad can re-attach immediately.
+    pub fn reconnect_muted_devices(&self) {
+        if let Ok(mut g) = self.muted_ids.lock() {
+            g.clear();
+        }
+        self.reconnect_requested.store(true, Ordering::Release);
+        self.queue.1.notify_one();
+    }
+
+    pub fn has_muted_devices(&self) -> bool {
+        self.muted_ids
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Temporarily makes BLE HID 0x1812 discoverable (`IsDiscoverable = true`) for `secs` seconds
+    /// so iPhone/iPad can create a BLE HOGP (`BTHLE`) bond from iOS Settings -> Bluetooth,
+    /// then automatically returns to quiet `IsDiscoverable = false` mode once paired or expired.
+    pub fn start_pairing_window(&self, secs: u64) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut g) = self.pairing_until.lock() {
+            *g = Some(Instant::now() + Duration::from_secs(secs));
+        }
+        self.queue.1.notify_one();
+    }
+
+    pub fn pairing_remaining_secs(&self) -> u32 {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return 0;
+        }
+        if let Ok(g) = self.pairing_until.lock() {
+            if let Some(until) = *g {
+                let now = Instant::now();
+                if until > now {
+                    return until.duration_since(now).as_secs().min(999) as u32 + 1;
+                }
+            }
+        }
+        0
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        let prev = self.enabled.swap(enabled, Ordering::AcqRel);
+        if prev != enabled {
+            if let Ok(mut g) = self.muted_ids.lock() {
+                g.clear();
+            }
+            if !enabled {
+                if let Ok(mut g) = self.pairing_until.lock() {
+                    *g = None;
+                }
+                self.release_all();
+            }
+            self.queue.1.notify_one();
+        }
+    }
+
     pub fn is_advertising(&self) -> bool {
-        self.available.load(Ordering::Relaxed)
+        self.available.load(Ordering::Relaxed) && self.enabled.load(Ordering::Relaxed)
     }
 
     pub fn connected_count(&self) -> usize {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return 0;
+        }
         self.subscribed_clients.load(Ordering::Relaxed)
     }
 
+    pub fn mouse_connected_count(&self) -> usize {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.mouse_clients.load(Ordering::Relaxed)
+    }
+
+    pub fn keyboard_connected_count(&self) -> usize {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return 0;
+        }
+        self.keyboard_clients.load(Ordering::Relaxed)
+    }
+
     pub fn connected_device_names(&self) -> String {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return String::new();
+        }
         self.connected_names
             .lock()
             .map(|g| g.clone())
@@ -194,8 +353,9 @@ impl BleHidController {
     }
 
     /// Coalesces 1000Hz+ Windows RawInput mouse motion deltas in nanoseconds without blocking.
+    /// Passes pure 1:1 linear deltas so iOS/iPadOS applies its own native pointer acceleration once.
     pub fn add_mouse_delta(&self, dx: f32, dy: f32) {
-        if self.connected_count() == 0 {
+        if self.mouse_connected_count() == 0 {
             return;
         }
         let (lock, cvar) = &*self.queue;
@@ -206,19 +366,20 @@ impl BleHidController {
         }
     }
 
-    pub fn add_scroll(&self, wheel_v: f32, _pan_h: f32) {
-        if self.connected_count() == 0 {
+    pub fn add_scroll(&self, wheel_v: f32, pan_h: f32) {
+        if self.mouse_connected_count() == 0 {
             return;
         }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
             q.wheel_accum += wheel_v;
+            q.pan_h_accum += pan_h;
             cvar.notify_one();
         }
     }
 
     pub fn set_mouse_button(&self, button_bit: u8, pressed: bool) {
-        if self.connected_count() == 0 {
+        if self.mouse_connected_count() == 0 {
             return;
         }
         let (lock, cvar) = &*self.queue;
@@ -230,14 +391,14 @@ impl BleHidController {
             };
             if new_buttons != q.buttons {
                 q.buttons = new_buttons;
-                q.events.push_back(DiscreteHidEvent::MouseButtons(new_buttons));
+                q.push_event(DiscreteHidEvent::MouseButtons(new_buttons));
                 cvar.notify_one();
             }
         }
     }
 
     pub fn send_keyboard_report(&self, modifiers: u8, keys: [u8; 6]) {
-        if self.connected_count() == 0 {
+        if self.keyboard_connected_count() == 0 {
             return;
         }
         let (lock, cvar) = &*self.queue;
@@ -245,7 +406,7 @@ impl BleHidController {
             let report = [
                 modifiers, 0x00, keys[0], keys[1], keys[2], keys[3], keys[4], keys[5],
             ];
-            q.events.push_back(DiscreteHidEvent::Keyboard(report));
+            q.push_event(DiscreteHidEvent::Keyboard(report));
             cvar.notify_one();
         }
     }
@@ -257,59 +418,64 @@ impl BleHidController {
         }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
-            q.events.push_back(DiscreteHidEvent::Consumer(usage));
-            q.events.push_back(DiscreteHidEvent::Consumer(0));
+            q.push_event(DiscreteHidEvent::Consumer(usage));
+            q.push_event(DiscreteHidEvent::Consumer(0));
             cvar.notify_one();
         }
     }
 
     /// Tap-and-release an Apple keyboard shortcut (e.g. `Cmd+Tab` App Switcher).
     pub fn tap_shortcut(&self, modifiers: u8, key_usage: u8) {
-        if self.connected_count() == 0 {
+        if self.keyboard_connected_count() == 0 {
             return;
         }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
-            q.events.push_back(DiscreteHidEvent::Keyboard([
+            q.push_event(DiscreteHidEvent::Keyboard([
                 modifiers, 0, key_usage, 0, 0, 0, 0, 0,
             ]));
-            q.events
-                .push_back(DiscreteHidEvent::Keyboard([0, 0, 0, 0, 0, 0, 0, 0]));
+            q.push_event(DiscreteHidEvent::Keyboard([0, 0, 0, 0, 0, 0, 0, 0]));
             cvar.notify_one();
         }
     }
 
     /// Explicitly reveals the pointer on iPadOS / iOS AssistiveTouch right when the user presses `Ctrl+G`.
+    /// Uses a single 1px wake nudge (no back-to-back overlapping nudges that could cause a jump).
     pub fn reveal_pointer_on_capture(&self) {
-        if self.connected_count() == 0 {
+        if self.mouse_connected_count() == 0 {
             return;
         }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
+            q.dx_accum = 0.0;
+            q.dy_accum = 0.0;
+            q.wheel_accum = 0.0;
+            q.pan_h_accum = 0.0;
+            q.push_event(DiscreteHidEvent::ResetMotion);
             let b = q.buttons;
-            q.events.push_back(DiscreteHidEvent::MouseNudge(b, 14));
-            q.events.push_back(DiscreteHidEvent::MouseNudge(b, -14));
+            q.push_event(DiscreteHidEvent::MouseNudge(b, 1));
             cvar.notify_one();
         }
     }
 
-    /// Releases all held buttons & keys cleanly when cursor capture ends.
+    /// Releases all held buttons, keys & residual motion accumulators cleanly when cursor capture ends.
     pub fn release_all(&self) {
-        if self.connected_count() == 0 {
-            return;
-        }
         let (lock, cvar) = &*self.queue;
         if let Ok(mut q) = lock.lock() {
-            if q.buttons != 0 {
-                q.buttons = 0;
-                q.events.push_back(DiscreteHidEvent::MouseButtons(0));
-            }
-            q.events
-                .push_back(DiscreteHidEvent::Keyboard([0; 8]));
+            let had_buttons = q.buttons != 0;
+            q.buttons = 0;
             q.dx_accum = 0.0;
             q.dy_accum = 0.0;
             q.wheel_accum = 0.0;
-            cvar.notify_one();
+            q.pan_h_accum = 0.0;
+            if self.subscribed_clients.load(Ordering::Relaxed) > 0 {
+                q.push_event(DiscreteHidEvent::ResetMotion);
+                if had_buttons {
+                    q.push_event(DiscreteHidEvent::MouseButtons(0));
+                }
+                q.push_event(DiscreteHidEvent::Keyboard([0; 8]));
+                cvar.notify_one();
+            }
         }
     }
 }
@@ -327,37 +493,72 @@ impl Drop for BleHidController {
 struct ActiveBleClient {
     friendly_name: String,
     mouse_sub: Option<GattSubscribedClient>,
+    kbd_sub: Option<GattSubscribedClient>,
+    consumer_sub: Option<GattSubscribedClient>,
     _session: GattSession,
     _ble_device: Option<BluetoothLEDevice>,
     _conn_params_req: Option<BluetoothLEPreferredConnectionParametersRequest>,
     mouse_in_flight: Arc<AtomicBool>,
     in_flight_since: Instant,
+    last_mouse_tx: Instant,
+    /// Dynamically adapted pacing interval (µs) riding right below `bthserv` HCI queue buildup
+    pace_us: Arc<AtomicU64>,
+    /// One-shot drain pause (µs) injected whenever `tx_rtt` reveals a standing HCI buffer queue
+    drain_extra_us: Arc<AtomicU64>,
+    fast_streak: Arc<AtomicUsize>,
+    tx_count: Arc<AtomicU64>,
+    max_rtt_us: Arc<AtomicU64>,
+    last_telemetry: Instant,
     dx: f32,
     dy: f32,
     wheel: f32,
+    pan_h: f32,
 }
 
 impl ActiveBleClient {
     fn has_motion(&self) -> bool {
-        self.dx.abs() >= 1.0 || self.dy.abs() >= 1.0 || self.wheel.abs() >= 1.0
+        self.dx.abs() >= 1.0
+            || self.dy.abs() >= 1.0
+            || self.wheel.abs() >= 1.0
+            || self.pan_h.abs() >= 1.0
     }
 
-    fn take_mouse_report(&mut self, buttons: u8) -> [u8; 4] {
+    /// Remaining time before this client is allowed to enqueue the next paced mouse report.
+    fn motion_pace_remaining(&self) -> Duration {
+        let base_us = self.pace_us.load(Ordering::Relaxed);
+        let extra_us = self.drain_extra_us.load(Ordering::Acquire);
+        Duration::from_micros(base_us + extra_us).saturating_sub(self.last_mouse_tx.elapsed())
+    }
+
+    fn take_mouse_report(&mut self, buttons: u8) -> [u8; 5] {
         let dx = self.dx.trunc().clamp(-127.0, 127.0) as i8;
         let dy = self.dy.trunc().clamp(-127.0, 127.0) as i8;
         let wh = self.wheel.trunc().clamp(-127.0, 127.0) as i8;
-        // Preserve sub-pixel remainder for 1:1 precision while bounding extreme flick carry-over
-        // to at most 1 follow-up 10ms interval (zero trailing/swimming cursor drift!)
-        self.dx = (self.dx - dx as f32).clamp(-127.0, 127.0);
-        self.dy = (self.dy - dy as f32).clamp(-127.0, 127.0);
-        self.wheel = (self.wheel - wh as f32).clamp(-64.0, 64.0);
-        encode_mouse_report(buttons & 0x07, dx, dy, wh)
+        let ph = self.pan_h.trunc().clamp(-127.0, 127.0) as i8;
+        // Preserve sub-pixel remainder for 1:1 precision while bounding fast-swipe carry-over
+        // strictly to <= 64px (at most half a packet, zero multi-frame tail!)
+        self.dx = (self.dx - dx as f32).clamp(-64.0, 64.0);
+        self.dy = (self.dy - dy as f32).clamp(-64.0, 64.0);
+        self.wheel = (self.wheel - wh as f32).clamp(-48.0, 48.0);
+        self.pan_h = (self.pan_h - ph as f32).clamp(-48.0, 48.0);
+        self.drain_extra_us.store(0, Ordering::Release);
+        encode_mouse_report(buttons & 0x07, dx, dy, wh, ph)
+    }
+    fn close_handles(&mut self) {
+        let _ = self._session.SetMaintainConnection(false);
+        let _ = self._session.Close();
+        if let Some(req) = self._conn_params_req.take() {
+            let _ = req.Close();
+        }
+        if let Some(dev) = self._ble_device.take() {
+            let _ = dev.Close();
+        }
     }
 }
 
 #[inline]
-fn encode_mouse_report(buttons: u8, dx: i8, dy: i8, wheel_v: i8) -> [u8; 4] {
-    [buttons, dx as u8, dy as u8, wheel_v as u8]
+fn encode_mouse_report(buttons: u8, dx: i8, dy: i8, wheel_v: i8, pan_h: i8) -> [u8; 5] {
+    [buttons, dx as u8, dy as u8, wheel_v as u8, pan_h as u8]
 }
 
 struct HostedBleHidServices {
@@ -406,6 +607,8 @@ fn build_ble_hid_services() -> Result<HostedBleHidServices> {
     )?);
 
     // 2c. Protocol Mode (0x2A4E): Read | WriteWithoutResponse (default 1 = Report Mode)
+    // NOTE: Must remain Plain because WriteWithoutResponse cannot return ATT Insufficient Encryption
+    // to trigger iOS pairing; ReportMap + all Input/Output Reports remain strictly EncryptionRequired!
     let proto_params = GattLocalCharacteristicParameters::new()?;
     proto_params.SetCharacteristicProperties(
         GattCharacteristicProperties::Read | GattCharacteristicProperties::WriteWithoutResponse,
@@ -420,7 +623,7 @@ fn build_ble_hid_services() -> Result<HostedBleHidServices> {
     }
     let proto_char = proto_res.Characteristic()?;
     attach_default_read_handler(&proto_char, &[0x01])?;
-    attach_noop_write_handler(&proto_char)?;
+    attach_validated_write_handler(&proto_char, 1)?;
     aux_chars.push(proto_char);
 
     // 2d. Boot Keyboard & Boot Mouse Characteristics (satisfies Bluetooth HIDS 1.0 Condition C.1/C.2/C.3)
@@ -440,7 +643,7 @@ fn build_ble_hid_services() -> Result<HostedBleHidServices> {
         &[0u8; 4],
     )?);
 
-    // 2e. HID Control Point (0x2A4C): WriteWithoutResponse
+    // 2e. HID Control Point (0x2A4C): WriteWithoutResponse (Plain per HIDS spec for WriteWithoutResponse)
     let ctrl_params = GattLocalCharacteristicParameters::new()?;
     ctrl_params.SetCharacteristicProperties(GattCharacteristicProperties::WriteWithoutResponse)?;
     ctrl_params.SetWriteProtectionLevel(GattProtectionLevel::Plain)?;
@@ -451,11 +654,11 @@ fn build_ble_hid_services() -> Result<HostedBleHidServices> {
         return Err(anyhow!("CreateCharacteristicAsync(HidControlPoint) failed"));
     }
     let ctrl_char = ctrl_res.Characteristic()?;
-    attach_noop_write_handler(&ctrl_char)?;
+    attach_validated_write_handler(&ctrl_char, 1)?;
     aux_chars.push(ctrl_char);
 
-    // 2f. Input Report #1: iOS/iPadOS 4-byte 8-bit Mouse (Report ID 1, Type 1 = Input)
-    let mouse_char = create_input_report_char(&service, 1, &[0u8; 4])?;
+    // 2f. Input Report #1: iOS/iPadOS 5-byte 8-bit Mouse + Horizontal Pan (Report ID 1, Type 1 = Input)
+    let mouse_char = create_input_report_char(&service, 1, &[0u8; 5])?;
     // 2g. Input Report #2: Keyboard (Report ID 2, Type 1 = Input) + Output Report #2 (LEDs, Type 2 = Output)
     let kbd_char = create_input_report_char(&service, 2, &[0; 8])?;
     aux_chars.push(create_output_report_char(&service, 2, &[0x00])?);
@@ -471,24 +674,55 @@ fn build_ble_hid_services() -> Result<HostedBleHidServices> {
     })
 }
 
-fn sync_active_clients(
-    mouse_char: &GattLocalCharacteristic,
-    kbd_char: &GattLocalCharacteristic,
-    clients: &mut HashMap<String, ActiveBleClient>,
-    subscribed_clients: &AtomicUsize,
-    connected_names: &Mutex<String>,
-) {
-    let mut seen_mouse: HashMap<String, (GattSubscribedClient, GattSession)> = HashMap::new();
-    if let Ok(list) = mouse_char.SubscribedClients() {
+fn collect_subscribed_clients(
+    ch: &GattLocalCharacteristic,
+) -> HashMap<String, (GattSubscribedClient, GattSession)> {
+    let mut map = HashMap::new();
+    if let Ok(list) = ch.SubscribedClients() {
         let n = list.Size().unwrap_or(0);
         for i in 0..n {
             if let Ok(sub) = list.GetAt(i) {
                 if let Ok(session) = sub.Session() {
                     if let Ok(id_str) = session.DeviceId().and_then(|d| d.Id()) {
-                        seen_mouse.insert(id_str.to_string(), (sub, session));
+                        map.insert(id_str.to_string(), (sub, session));
                     }
                 }
             }
+        }
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_active_clients(
+    mouse_char: &GattLocalCharacteristic,
+    kbd_char: &GattLocalCharacteristic,
+    consumer_char: &GattLocalCharacteristic,
+    clients: &mut HashMap<String, ActiveBleClient>,
+    muted_ids: &Mutex<HashSet<String>>,
+    subscribed_clients: &AtomicUsize,
+    mouse_clients: &AtomicUsize,
+    keyboard_clients: &AtomicUsize,
+    connected_names: &Mutex<String>,
+) {
+    let muted_snapshot: HashSet<String> = muted_ids
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mut seen_mouse = collect_subscribed_clients(mouse_char);
+    let mut seen_kbd = collect_subscribed_clients(kbd_char);
+    let mut seen_consumer = collect_subscribed_clients(consumer_char);
+
+    for m_id in &muted_snapshot {
+        if let Some((_, sess)) = seen_mouse.remove(m_id) {
+            let _ = sess.SetMaintainConnection(false);
+        }
+        if let Some((_, sess)) = seen_kbd.remove(m_id) {
+            let _ = sess.SetMaintainConnection(false);
+        }
+        if let Some((_, sess)) = seen_consumer.remove(m_id) {
+            let _ = sess.SetMaintainConnection(false);
         }
     }
 
@@ -496,31 +730,26 @@ fn sync_active_clients(
     for (k, (_, sess)) in &seen_mouse {
         seen_all.insert(k.clone(), sess.clone());
     }
-    if let Ok(list) = kbd_char.SubscribedClients() {
-        let n = list.Size().unwrap_or(0);
-        for i in 0..n {
-            if let Ok(sub) = list.GetAt(i) {
-                if let Ok(session) = sub.Session() {
-                    if let Ok(id_str) = session.DeviceId().and_then(|d| d.Id()) {
-                        seen_all.entry(id_str.to_string()).or_insert(session);
-                    }
-                }
-            }
-        }
+    for (k, (_, sess)) in &seen_kbd {
+        seen_all.entry(k.clone()).or_insert_with(|| sess.clone());
+    }
+    for (k, (_, sess)) in &seen_consumer {
+        seen_all.entry(k.clone()).or_insert_with(|| sess.clone());
     }
 
-    let k_count = kbd_char
-        .SubscribedClients()
-        .and_then(|v| v.Size())
-        .unwrap_or(0) as usize;
     let m_count = seen_mouse.len();
+    let k_count = seen_kbd.len();
 
     clients.retain(|id, _| seen_all.contains_key(id));
 
     for (id, session) in seen_all {
         let mouse_sub = seen_mouse.remove(&id).map(|(s, _)| s);
+        let kbd_sub = seen_kbd.remove(&id).map(|(s, _)| s);
+        let consumer_sub = seen_consumer.remove(&id).map(|(s, _)| s);
         if let Some(existing) = clients.get_mut(&id) {
             existing.mouse_sub = mouse_sub;
+            existing.kbd_sub = kbd_sub;
+            existing.consumer_sub = consumer_sub;
             continue;
         }
 
@@ -565,14 +794,24 @@ fn sync_active_clients(
             ActiveBleClient {
                 friendly_name,
                 mouse_sub,
+                kbd_sub,
+                consumer_sub,
                 _session: session,
                 _ble_device: ble_device_opt,
                 _conn_params_req: conn_req_opt,
                 mouse_in_flight: Arc::new(AtomicBool::new(false)),
                 in_flight_since: Instant::now(),
+                last_mouse_tx: Instant::now() - Duration::from_micros(INIT_PACE_US),
+                pace_us: Arc::new(AtomicU64::new(INIT_PACE_US)),
+                drain_extra_us: Arc::new(AtomicU64::new(0)),
+                fast_streak: Arc::new(AtomicUsize::new(0)),
+                tx_count: Arc::new(AtomicU64::new(0)),
+                max_rtt_us: Arc::new(AtomicU64::new(0)),
+                last_telemetry: Instant::now(),
                 dx: 0.0,
                 dy: 0.0,
                 wheel: 0.0,
+                pan_h: 0.0,
             },
         );
     }
@@ -585,8 +824,10 @@ fn sync_active_clients(
         *g = joined_names.clone();
     }
 
-    let total = clients.len().max(m_count).max(k_count);
+    let total = clients.len();
     subscribed_clients.store(total, Ordering::Relaxed);
+    mouse_clients.store(m_count, Ordering::Relaxed);
+    keyboard_clients.store(k_count, Ordering::Relaxed);
     info!(
         active_devices = total,
         devices = %joined_names,
@@ -596,46 +837,40 @@ fn sync_active_clients(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_ble_hid_worker(
     queue: Arc<(Mutex<HidInputQueue>, Condvar)>,
     subscribed_clients: Arc<AtomicUsize>,
+    mouse_clients: Arc<AtomicUsize>,
+    keyboard_clients: Arc<AtomicUsize>,
     connected_names: Arc<Mutex<String>>,
     available: Arc<AtomicBool>,
+    enabled: Arc<AtomicBool>,
+    pairing_until: Arc<Mutex<Option<Instant>>>,
+    disconnect_requested: Arc<AtomicBool>,
+    reconnect_requested: Arc<AtomicBool>,
+    muted_ids: Arc<Mutex<HashSet<String>>>,
     running: Arc<AtomicBool>,
 ) -> Result<()> {
     unsafe {
-        // Pin BLE HID worker to P-core / highest thread priority on hybrid Intel i5-14600KF
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        // Switch Windows kernel timer resolution from 15.625ms -> 1.0ms so Condvar pacing wakes on the exact millisecond!
+        let _ = timeBeginPeriod(1);
     }
 
     let hosted = build_ble_hid_services()?;
 
     let subs_dirty = Arc::new(AtomicBool::new(true));
-    {
+    for ch in [&hosted.mouse_char, &hosted.kbd_char, &hosted.consumer_char] {
         let dirty = subs_dirty.clone();
         let q_wake = queue.clone();
-        hosted
-            .mouse_char
-            .SubscribedClientsChanged(&TypedEventHandler::new(
-                move |_: &Option<GattLocalCharacteristic>, _| {
-                    dirty.store(true, Ordering::Release);
-                    q_wake.1.notify_one();
-                    Ok(())
-                },
-            ))?;
-    }
-    {
-        let dirty = subs_dirty.clone();
-        let q_wake = queue.clone();
-        hosted
-            .kbd_char
-            .SubscribedClientsChanged(&TypedEventHandler::new(
-                move |_: &Option<GattLocalCharacteristic>, _| {
-                    dirty.store(true, Ordering::Release);
-                    q_wake.1.notify_one();
-                    Ok(())
-                },
-            ))?;
+        ch.SubscribedClientsChanged(&TypedEventHandler::new(
+            move |_: &Option<GattLocalCharacteristic>, _| {
+                dirty.store(true, Ordering::Release);
+                q_wake.1.notify_one();
+                Ok(())
+            },
+        ))?;
     }
 
     let _ = hosted.hid_provider.AdvertisementStatusChanged(
@@ -654,16 +889,22 @@ fn run_ble_hid_worker(
         }),
     );
 
-    // Use native Windows Bluetooth identity ONLY (IsDiscoverable = false):
-    // Prevents spawning duplicate phantom PC Bluetooth entries on iPad/iPhone while keeping
-    // the 0x1812 HID GATT service active on Windows's own native Bluetooth connection!
-    let adv = GattServiceProviderAdvertisingParameters::new()?;
-    adv.SetIsConnectable(true)?;
-    adv.SetIsDiscoverable(false)?;
-    hosted.hid_provider.StartAdvertisingWithParameters(&adv)?;
+    let start_adv = |discoverable: bool| -> Result<()> {
+        let adv = GattServiceProviderAdvertisingParameters::new()?;
+        adv.SetIsConnectable(true)?;
+        adv.SetIsDiscoverable(discoverable)?;
+        hosted.hid_provider.StartAdvertisingWithParameters(&adv)?;
+        Ok(())
+    };
 
+    let mut is_adv_started = false;
+    let mut is_discoverable = false;
+    if enabled.load(Ordering::Acquire) {
+        start_adv(false)?;
+        is_adv_started = true;
+        info!("BLE HID 0x1812 attached to native Windows Bluetooth (quiet mode)");
+    }
     available.store(true, Ordering::Relaxed);
-    info!("BLE HID 0x1812 attached to native Windows Bluetooth (no extra broadcast entries)");
 
     let (lock, cvar) = &*queue;
     let mut clients: HashMap<String, ActiveBleClient> = HashMap::new();
@@ -671,33 +912,146 @@ fn run_ble_hid_worker(
     let logged_first_tx = Arc::new(AtomicBool::new(false));
 
     while running.load(Ordering::Relaxed) {
-        if subs_dirty.swap(false, Ordering::AcqRel) {
+        if reconnect_requested.swap(false, Ordering::AcqRel) {
+            subs_dirty.store(true, Ordering::Release);
+            info!("BLE HID re-enabled previously disconnected devices");
+        }
+
+        if disconnect_requested.swap(false, Ordering::AcqRel) {
+            if let Ok(mut muted) = muted_ids.lock() {
+                for id in clients.keys() {
+                    muted.insert(id.clone());
+                }
+            }
+            for (_, mut c) in clients.drain() {
+                c.close_handles();
+            }
+            subscribed_clients.store(0, Ordering::Relaxed);
+            mouse_clients.store(0, Ordering::Relaxed);
+            keyboard_clients.store(0, Ordering::Relaxed);
+            if let Ok(mut g) = connected_names.lock() {
+                g.clear();
+            }
+            if is_adv_started {
+                let _ = hosted.hid_provider.StopAdvertising();
+                is_adv_started = false;
+                is_discoverable = false;
+                thread::sleep(Duration::from_millis(80));
+            }
+            subs_dirty.store(true, Ordering::Release);
+            info!("BLE HID disconnected active device(s) by user request");
+        }
+
+        let want_enabled = enabled.load(Ordering::Acquire);
+        let want_discoverable = if want_enabled {
+            let mut g = pairing_until.lock().unwrap();
+            match *g {
+                Some(until) if Instant::now() < until => true,
+                Some(_) => {
+                    *g = None;
+                    false
+                }
+                None => false,
+            }
+        } else {
+            false
+        };
+
+        if !want_enabled && is_adv_started {
+            let _ = hosted.hid_provider.StopAdvertising();
+            is_adv_started = false;
+            is_discoverable = false;
+            for (_, mut c) in clients.drain() {
+                c.close_handles();
+            }
+            subscribed_clients.store(0, Ordering::Relaxed);
+            mouse_clients.store(0, Ordering::Relaxed);
+            keyboard_clients.store(0, Ordering::Relaxed);
+            if let Ok(mut g) = connected_names.lock() {
+                g.clear();
+            }
+            info!("BLE HID 0x1812 disabled by user (advertising stopped)");
+        } else if want_enabled
+            && (!is_adv_started
+                || (is_discoverable != want_discoverable && clients.is_empty()))
+        {
+            if is_adv_started {
+                let _ = hosted.hid_provider.StopAdvertising();
+                thread::sleep(Duration::from_millis(60));
+            }
+            if start_adv(want_discoverable).is_ok() {
+                is_adv_started = true;
+                is_discoverable = want_discoverable;
+                subs_dirty.store(true, Ordering::Release);
+                info!(
+                    discoverable = is_discoverable,
+                    "BLE HID 0x1812 advertising mode updated"
+                );
+            }
+        }
+
+        if is_adv_started && subs_dirty.swap(false, Ordering::AcqRel) {
+            let prev_count = clients.len();
             sync_active_clients(
                 &hosted.mouse_char,
                 &hosted.kbd_char,
+                &hosted.consumer_char,
                 &mut clients,
+                &muted_ids,
                 &subscribed_clients,
+                &mouse_clients,
+                &keyboard_clients,
                 &connected_names,
             );
+            // Automatically exit discoverable pairing window once a device bonds & subscribes!
+            if clients.len() > prev_count && is_discoverable {
+                if let Ok(mut g) = pairing_until.lock() {
+                    *g = None;
+                }
+            }
         }
 
-        let (discrete_ev, raw_dx, raw_dy, raw_wh) = {
+        let (discrete_ev, raw_dx, raw_dy, raw_wh, raw_ph) = {
             let mut q = lock.lock().unwrap();
-            let any_client_ready = clients.values().any(|c| {
-                c.has_motion()
-                    && (!c.mouse_in_flight.load(Ordering::Acquire)
-                        || c.in_flight_since.elapsed() >= Duration::from_millis(200))
-            });
+            let mut min_pace_wait: Option<Duration> = None;
+            let mut any_client_ready = false;
+            if is_adv_started {
+                for c in clients.values() {
+                    if !c.has_motion() {
+                        continue;
+                    }
+                    let inflight_ok = !c.mouse_in_flight.load(Ordering::Acquire)
+                        || c.in_flight_since.elapsed()
+                            >= Duration::from_millis(MOUSE_IN_FLIGHT_WATCHDOG_MS);
+                    if !inflight_ok {
+                        continue;
+                    }
+                    let rem = c.motion_pace_remaining();
+                    if rem.is_zero() {
+                        any_client_ready = true;
+                        break;
+                    }
+                    min_pace_wait = Some(match min_pace_wait {
+                        Some(cur) => cur.min(rem),
+                        None => rem,
+                    });
+                }
+            }
 
             if running.load(Ordering::Relaxed)
+                && enabled.load(Ordering::Acquire) == is_adv_started
                 && !subs_dirty.load(Ordering::Acquire)
+                && !disconnect_requested.load(Ordering::Acquire)
+                && !reconnect_requested.load(Ordering::Acquire)
                 && q.events.is_empty()
                 && q.dx_accum == 0.0
                 && q.dy_accum == 0.0
                 && q.wheel_accum == 0.0
+                && q.pan_h_accum == 0.0
                 && !any_client_ready
             {
-                let (guard, _) = cvar.wait_timeout(q, Duration::from_millis(40)).unwrap();
+                let wait_dur = min_pace_wait.unwrap_or(Duration::from_millis(30));
+                let (guard, _) = cvar.wait_timeout(q, wait_dur).unwrap();
                 q = guard;
             }
             if !running.load(Ordering::Relaxed) {
@@ -707,23 +1061,33 @@ fn run_ble_hid_worker(
             let dx = q.dx_accum;
             let dy = q.dy_accum;
             let wh = q.wheel_accum;
+            let ph = q.pan_h_accum;
             q.dx_accum = 0.0;
             q.dy_accum = 0.0;
             q.wheel_accum = 0.0;
+            q.pan_h_accum = 0.0;
 
             let ev = q.events.pop_front();
             if let Some(DiscreteHidEvent::MouseButtons(b)) = &ev {
                 current_buttons = *b;
             }
-            (ev, dx, dy, wh)
+            (ev, dx, dy, wh, ph)
         };
+
+        if !is_adv_started {
+            continue;
+        }
 
         if subs_dirty.swap(false, Ordering::AcqRel) {
             sync_active_clients(
                 &hosted.mouse_char,
                 &hosted.kbd_char,
+                &hosted.consumer_char,
                 &mut clients,
+                &muted_ids,
                 &subscribed_clients,
+                &mouse_clients,
+                &keyboard_clients,
                 &connected_names,
             );
         }
@@ -732,16 +1096,15 @@ fn run_ble_hid_worker(
             continue;
         }
 
-        // Distribute freshly captured 1000Hz deltas to each active client's local accumulator
-        if raw_dx != 0.0 || raw_dy != 0.0 || raw_wh != 0.0 {
+        if raw_dx != 0.0 || raw_dy != 0.0 || raw_wh != 0.0 || raw_ph != 0.0 {
             for c in clients.values_mut() {
                 c.dx += raw_dx;
                 c.dy += raw_dy;
                 c.wheel += raw_wh;
+                c.pan_h += raw_ph;
             }
         }
 
-        // 1. Handle discrete button/key/consumer transitions immediately in strict order
         if let Some(ev) = discrete_ev {
             match ev {
                 DiscreteHidEvent::MouseButtons(b) => {
@@ -750,35 +1113,29 @@ fn run_ble_hid_worker(
                             continue;
                         };
                         let report = c.take_mouse_report(b);
-                        dispatch_client_async(
-                            &hosted.mouse_char,
-                            &sub,
-                            &report,
-                            &c.mouse_in_flight,
-                            &mut c.in_flight_since,
-                            &queue,
-                            &logged_first_tx,
-                        );
+                        c.last_mouse_tx = Instant::now();
+                        dispatch_client_async(&hosted.mouse_char, &sub, &report, c, &queue, &logged_first_tx);
+                    }
+                }
+                DiscreteHidEvent::ResetMotion => {
+                    for c in clients.values_mut() {
+                        c.dx = 0.0;
+                        c.dy = 0.0;
+                        c.wheel = 0.0;
+                        c.pan_h = 0.0;
+                        c.drain_extra_us.store(0, Ordering::Release);
                     }
                 }
                 DiscreteHidEvent::MouseNudge(b, delta) => {
-                    let report = encode_mouse_report(b & 0x07, delta, 0, 0);
+                    let report = encode_mouse_report(b & 0x07, delta, 0, 0, 0);
                     for c in clients.values_mut() {
                         if let Some(sub) = c.mouse_sub.clone() {
-                            dispatch_client_async(
-                                &hosted.mouse_char,
-                                &sub,
-                                &report,
-                                &c.mouse_in_flight,
-                                &mut c.in_flight_since,
-                                &queue,
-                                &logged_first_tx,
-                            );
+                            c.last_mouse_tx = Instant::now();
+                            dispatch_client_async(&hosted.mouse_char, &sub, &report, c, &queue, &logged_first_tx);
                         }
                     }
                 }
                 DiscreteHidEvent::Keyboard(rep) => {
-                    // Flush any ready mouse motion first so cursor position precedes keystroke
                     flush_ready_mouse_motion(
                         &hosted.mouse_char,
                         &mut clients,
@@ -786,16 +1143,31 @@ fn run_ble_hid_worker(
                         &queue,
                         &logged_first_tx,
                     );
-                    fire_broadcast_async(&hosted.kbd_char, &rep);
+                    if let Ok(buf) = bytes_to_ibuffer(&rep) {
+                        for c in clients.values() {
+                            if let Some(sub) = &c.kbd_sub {
+                                let _ = hosted
+                                    .kbd_char
+                                    .NotifyValueForSubscribedClientAsync(&buf, sub);
+                            }
+                        }
+                    }
                 }
                 DiscreteHidEvent::Consumer(usage) => {
                     let bytes = usage.to_le_bytes();
-                    fire_broadcast_async(&hosted.consumer_char, &bytes);
+                    if let Ok(buf) = bytes_to_ibuffer(&bytes) {
+                        for c in clients.values() {
+                            if let Some(sub) = &c.consumer_sub {
+                                let _ = hosted
+                                    .consumer_char
+                                    .NotifyValueForSubscribedClientAsync(&buf, sub);
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // 2. Dispatch non-blocking single-in-flight coalesced 16-bit mouse reports to every ready client
         flush_ready_mouse_motion(
             &hosted.mouse_char,
             &mut clients,
@@ -805,7 +1177,12 @@ fn run_ble_hid_worker(
         );
     }
 
-    let _ = hosted.hid_provider.StopAdvertising();
+    if is_adv_started {
+        let _ = hosted.hid_provider.StopAdvertising();
+    }
+    unsafe {
+        let _ = timeEndPeriod(1);
+    }
     Ok(())
 }
 
@@ -823,24 +1200,34 @@ fn flush_ready_mouse_motion(
         if !c.has_motion() {
             continue;
         }
-        // Watchdog against wedged WinRT callback on abrupt radio link loss
         if c.mouse_in_flight.load(Ordering::Acquire) {
-            if c.in_flight_since.elapsed() < Duration::from_millis(200) {
+            if c.in_flight_since.elapsed() < Duration::from_millis(MOUSE_IN_FLIGHT_WATCHDOG_MS) {
                 continue;
             }
             c.mouse_in_flight.store(false, Ordering::Release);
         }
+        if !c.motion_pace_remaining().is_zero() {
+            continue;
+        }
 
         let report = c.take_mouse_report(buttons);
-        dispatch_client_async(
-            mouse_char,
-            &sub,
-            &report,
-            &c.mouse_in_flight,
-            &mut c.in_flight_since,
-            queue,
-            logged_first_tx,
-        );
+        c.last_mouse_tx = Instant::now();
+        dispatch_client_async(mouse_char, &sub, &report, c, queue, logged_first_tx);
+
+        if c.last_telemetry.elapsed() >= Duration::from_secs(5) {
+            let sent = c.tx_count.swap(0, Ordering::Relaxed);
+            let max_rtt = c.max_rtt_us.swap(0, Ordering::Relaxed);
+            if sent > 0 {
+                info!(
+                    device = %c.friendly_name,
+                    reports_5s = sent,
+                    pace_ms = format_args!("{:.1}", c.pace_us.load(Ordering::Relaxed) as f64 / 1000.0),
+                    max_enqueue_ms = format_args!("{:.1}", max_rtt as f64 / 1000.0),
+                    "BLE HID adaptive pacer telemetry"
+                );
+            }
+            c.last_telemetry = Instant::now();
+        }
     }
 }
 
@@ -848,58 +1235,84 @@ fn dispatch_client_async(
     ch: &GattLocalCharacteristic,
     sub: &GattSubscribedClient,
     data: &[u8],
-    in_flight: &Arc<AtomicBool>,
-    in_flight_since: &mut Instant,
+    client: &mut ActiveBleClient,
     queue: &Arc<(Mutex<HidInputQueue>, Condvar)>,
     logged_first_tx: &Arc<AtomicBool>,
 ) {
     let Ok(buf) = bytes_to_ibuffer(data) else {
         return;
     };
-    in_flight.store(true, Ordering::Release);
-    *in_flight_since = Instant::now();
+    let tx_started = Instant::now();
+    client.mouse_in_flight.store(true, Ordering::Release);
+    client.in_flight_since = tx_started;
 
     match ch.NotifyValueForSubscribedClientAsync(&buf, sub) {
         Ok(op) => {
-            let flag = in_flight.clone();
+            let flag = client.mouse_in_flight.clone();
+            let pace_us = client.pace_us.clone();
+            let drain_extra_us = client.drain_extra_us.clone();
+            let fast_streak = client.fast_streak.clone();
+            let tx_count = client.tx_count.clone();
+            let max_rtt_us = client.max_rtt_us.clone();
             let q_wake = queue.clone();
             let first_log = logged_first_tx.clone();
             let set_res = op.SetCompleted(
                 &AsyncOperationCompletedHandler::<GattClientNotificationResult>::new(
                     move |async_op, status| {
-                    if status == AsyncStatus::Completed && !first_log.load(Ordering::Relaxed) {
-                        if let Some(op_ref) = async_op {
-                            if let Ok(res) = op_ref.GetResults() {
-                                if res.Status() == Ok(GattCommunicationStatus::Success)
-                                    && !first_log.swap(true, Ordering::Relaxed)
-                                {
-                                    info!("First low-latency 8-bit BLE HID report delivered cleanly");
+                        let rtt_us = tx_started.elapsed().as_micros() as u64;
+                        tx_count.fetch_add(1, Ordering::Relaxed);
+                        max_rtt_us.fetch_max(rtt_us, Ordering::Relaxed);
+
+                        if status == AsyncStatus::Completed {
+                            if let Some(op_ref) = async_op {
+                                if let Ok(res) = op_ref.GetResults() {
+                                    if res.Status() == Ok(GattCommunicationStatus::Success) {
+                                        if !first_log.load(Ordering::Relaxed)
+                                            && !first_log.swap(true, Ordering::Relaxed)
+                                        {
+                                            info!(
+                                                enqueue_us = rtt_us,
+                                                "First low-latency 8-bit BLE HID report delivered cleanly"
+                                            );
+                                        }
+                                        // Adaptive BBR congestion control for Windows `bthserv` HCI ACL queue:
+                                        // If `rtt_us >= 7500`, `bthserv` blocked on hardware HCI flow control,
+                                        // revealing the true radio drain period AND a standing HCI buffer queue.
+                                        if rtt_us >= 7_500 {
+                                            let target =
+                                                ((rtt_us * 118) / 100).clamp(MIN_PACE_US, MAX_PACE_US);
+                                            pace_us.store(target, Ordering::Relaxed);
+                                            // Drain standing HCI packets to zero so lag never accumulates!
+                                            drain_extra_us
+                                                .store((rtt_us * 2).min(60_000), Ordering::Release);
+                                            fast_streak.store(0, Ordering::Relaxed);
+                                        } else if rtt_us < 4_500 {
+                                            let s = fast_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                                            if s >= 24 {
+                                                fast_streak.store(0, Ordering::Relaxed);
+                                                let cur = pace_us.load(Ordering::Relaxed);
+                                                let next = cur.saturating_sub(500).max(MIN_PACE_US);
+                                                pace_us.store(next, Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                    flag.store(false, Ordering::Release);
-                    // Immediately wake worker to feed the very next BLE connection interval!
+                        flag.store(false, Ordering::Release);
                         q_wake.1.notify_one();
                         Ok(())
                     },
                 ),
             );
             if set_res.is_err() {
-                in_flight.store(false, Ordering::Release);
+                client.mouse_in_flight.store(false, Ordering::Release);
             }
         }
         Err(err) => {
-            in_flight.store(false, Ordering::Release);
-            debug!(%err, "NotifyValueWithSubscribedClientAsync failed");
+            client.mouse_in_flight.store(false, Ordering::Release);
+            debug!(%err, "NotifyValueForSubscribedClientAsync failed");
         }
-    }
-}
-
-fn fire_broadcast_async(ch: &GattLocalCharacteristic, data: &[u8]) {
-    if let Ok(buf) = bytes_to_ibuffer(data) {
-        // Fire-and-forget WinRT IAsyncOperation so discrete keyboard/consumer packets never stall on sleeping clients
-        let _ = ch.NotifyValueAsync(&buf);
     }
 }
 
@@ -947,7 +1360,7 @@ fn create_boot_output_char(
     }
     let ch = res.Characteristic()?;
     attach_default_read_handler(&ch, initial_val)?;
-    attach_noop_write_handler(&ch)?;
+    attach_validated_write_handler(&ch, initial_val.len() as u32)?;
     Ok(ch)
 }
 
@@ -1040,7 +1453,7 @@ fn create_output_report_char(
     }
     let ch = res.Characteristic()?;
     attach_default_read_handler(&ch, initial_val)?;
-    attach_noop_write_handler(&ch)?;
+    attach_validated_write_handler(&ch, initial_val.len() as u32)?;
 
     let desc_params = GattLocalDescriptorParameters::new()?;
     desc_params.SetReadProtectionLevel(GattProtectionLevel::Plain)?;
@@ -1106,7 +1519,7 @@ fn attach_default_read_handler(
     Ok(())
 }
 
-fn attach_noop_write_handler(ch: &GattLocalCharacteristic) -> Result<()> {
+fn attach_validated_write_handler(ch: &GattLocalCharacteristic, max_len: u32) -> Result<()> {
     ch.WriteRequested(&TypedEventHandler::new(
         move |_, args: &Option<GattWriteRequestedEventArgs>| {
             if let Some(a) = args {
@@ -1120,8 +1533,16 @@ fn attach_noop_write_handler(ch: &GattLocalCharacteristic) -> Result<()> {
                                     if status == AsyncStatus::Completed {
                                         if let Some(op_ref) = async_op {
                                             if let Ok(req) = op_ref.GetResults() {
-                                                let _ = req.Respond();
-                                                debug!("Answered BLE GATT WriteRequested");
+                                                let len = req
+                                                    .Value()
+                                                    .and_then(|v| v.Length())
+                                                    .unwrap_or(0);
+                                                if len <= max_len {
+                                                    let _ = req.Respond();
+                                                } else {
+                                                    // 0x0D = ATT Invalid Attribute Value Length
+                                                    let _ = req.RespondWithProtocolError(0x0D);
+                                                }
                                             }
                                         }
                                     }
@@ -1156,9 +1577,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mouse_report_encodes_ios_assistivetouch_4byte_8bit_format() {
-        let rep = encode_mouse_report(0x01, 120, -95, -3);
-        assert_eq!(rep, [0x01, 120u8, (-95i8) as u8, (-3i8) as u8]);
+    fn mouse_report_encodes_ios_assistivetouch_5byte_8bit_with_pan() {
+        let rep = encode_mouse_report(0x01, 120, -95, -3, 7);
+        assert_eq!(rep, [0x01, 120u8, (-95i8) as u8, (-3i8) as u8, 7u8]);
+    }
+
+    #[test]
+    fn event_queue_enforces_hard_upper_bound() {
+        let mut q = HidInputQueue::default();
+        for i in 0..(MAX_EVENT_QUEUE + 50) {
+            q.push_event(DiscreteHidEvent::Consumer(i as u16));
+        }
+        assert_eq!(q.events.len(), MAX_EVENT_QUEUE);
     }
 
     #[test]

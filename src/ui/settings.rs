@@ -24,6 +24,14 @@ pub struct UiActions {
     pub trigger_ios_app_switcher: bool,
     pub trigger_ios_keyboard: bool,
     pub open_windows_bluetooth: bool,
+    pub ble_hid_changed: bool,
+    pub start_ble_pairing: bool,
+    pub disconnect_airplay: bool,
+    pub disconnect_ble: bool,
+    pub reconnect_ble: bool,
+    pub switch_new_device: bool,
+    pub fullscreen_zoom_in: bool,
+    pub fullscreen_zoom_out: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,14 +92,20 @@ pub struct StreamStats {
     pub fps: f32,
     pub ble_advertising: bool,
     pub ble_clients: usize,
+    pub ble_mouse_clients: usize,
+    pub ble_keyboard_clients: usize,
+    pub ble_pairing_secs: u32,
+    pub ble_has_muted: bool,
     pub ble_device_names: String,
     pub cursor_captured: bool,
     pub is_fullscreen: bool,
+    pub fullscreen_video_overlaps_sidebar: bool,
     pub control_toast: Option<HudToast>,
 }
 
 pub struct SettingsUi {
     pub open: bool,
+    fullscreen_sidebar_expanded: bool,
     draft_name: String,
     resolution_notice: bool,
 }
@@ -100,9 +114,18 @@ impl SettingsUi {
     pub fn new(initial_name: &str) -> Self {
         Self {
             open: false,
+            fullscreen_sidebar_expanded: false,
             draft_name: initial_name.to_string(),
             resolution_notice: false,
         }
+    }
+
+    pub fn is_fullscreen_sidebar_expanded(&self) -> bool {
+        self.fullscreen_sidebar_expanded
+    }
+
+    pub fn collapse_fullscreen_sidebar(&mut self) {
+        self.fullscreen_sidebar_expanded = false;
     }
 
     pub fn apply_theme_and_fonts(ctx: &Context) {
@@ -148,7 +171,10 @@ impl SettingsUi {
     /// returns `false` -> 0% egui overhead, pure floating iPhone/iPad bezel!
     pub fn needs_render(&self, cfg: &AppConfig, stats: &StreamStats) -> bool {
         if stats.is_fullscreen {
-            return self.open || stats.cursor_captured || stats.control_toast.is_some();
+            return cfg.show_sidebar
+                || self.open
+                || stats.cursor_captured
+                || stats.control_toast.is_some();
         }
         !stats.connected
             || cfg.show_sidebar
@@ -232,16 +258,17 @@ impl SettingsUi {
             );
         }
 
-        // 3. Detached Floating Right Action Bar (outside the device bezel over transparent desktop!)
-        if cfg.show_sidebar && !stats.is_fullscreen {
+        // 3. Detached Floating Right Action Bar (beside bezel in windowed mode; pinned top-right in Fullscreen!)
+        if cfg.show_sidebar {
             self.draw_detached_sidebar(ctx, cfg, stats, shell, &mut actions);
         }
 
-        // 4. Detached Settings Drawer (opens beside the right bar; or top-right in Fullscreen)
+        // 4. Detached Settings Drawer (opens beside the right bar; or top-right beside the bar in Fullscreen)
         if self.open {
             if stats.is_fullscreen {
+                let right_offset = if cfg.show_sidebar { -72.0 } else { -18.0 };
                 egui::Window::new("Cài đặt AirPlay & Điều khiển")
-                    .anchor(Align2::RIGHT_TOP, Vec2::new(-18.0, 18.0))
+                    .anchor(Align2::RIGHT_TOP, Vec2::new(right_offset, 14.0))
                     .collapsible(false)
                     .resizable(false)
                     .default_width(340.0)
@@ -412,38 +439,104 @@ impl SettingsUi {
         shell: &DeviceShellLayout,
         actions: &mut UiActions,
     ) {
-        egui::Area::new(Id::new("detached_right_sidebar"))
-            .fixed_pos(Pos2::new(shell.sidebar_x, shell.chassis_rect[1] + 8.0))
-            .show(ctx, |ui| {
+        let should_auto_collapse = stats.is_fullscreen && stats.fullscreen_video_overlaps_sidebar;
+        if !should_auto_collapse {
+            self.fullscreen_sidebar_expanded = false;
+        }
+
+        let area = if stats.is_fullscreen {
+            egui::Area::new(Id::new("detached_right_sidebar"))
+                .pivot(Align2::RIGHT_TOP)
+                .fixed_pos(Pos2::new(ctx.screen_rect().right() - 14.0, 14.0))
+        } else {
+            egui::Area::new(Id::new("detached_right_sidebar"))
+                .fixed_pos(Pos2::new(shell.sidebar_x, shell.chassis_rect[1] + 8.0))
+        };
+
+        // Compact collapsed trigger button (`⠿`) when fullscreen video reaches the menu bar area
+        if should_auto_collapse && !self.fullscreen_sidebar_expanded {
+            area.show(ctx, |ui| {
                 Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(18, 21, 28, 240))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 52, 68)))
-                    .rounding(Rounding::same(14.0))
-                    .inner_margin(Margin::symmetric(5.0, 8.0))
+                    .fill(Color32::from_rgba_unmultiplied(18, 21, 28, 200))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 62, 82)))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::symmetric(5.0, 5.0))
                     .show(ui, |ui| {
                         ui.set_width(36.0);
                         ui.vertical_centered(|ui| {
-                            ui.spacing_mut().item_spacing.y = 4.0;
+                            if sidebar_btn(ui, "⠿", false, Some(Color32::from_rgb(226, 232, 240)))
+                                .on_hover_text("Mở thanh chức năng (Ctrl+B ẩn/hiện)")
+                                .clicked()
+                            {
+                                self.fullscreen_sidebar_expanded = true;
+                            }
+                        });
+                    });
+            });
+            return;
+        }
 
-                            // Drag grip handle at top of bar
+        area.show(ctx, |ui| {
+            Frame::none()
+                .fill(Color32::from_rgba_unmultiplied(18, 21, 28, 240))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(44, 52, 68)))
+                .rounding(Rounding::same(14.0))
+                .inner_margin(Margin::symmetric(5.0, 8.0))
+                .show(ui, |ui| {
+                    ui.set_width(36.0);
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+
+                        // Top `⠿` button: drag grip in windowed mode; collapse toggle when overlapping in Fullscreen!
+                        if !stats.is_fullscreen {
                             let grip = ui
                                 .add_sized([32.0, 20.0], egui::Button::new("⠿").frame(false))
                                 .on_hover_text("Giữ kéo để di chuyển cửa sổ (hoặc kéo trực tiếp màn hình/viền máy)");
                             if grip.drag_started() {
                                 actions.start_window_drag = true;
                             }
+                        } else if should_auto_collapse
+                            && sidebar_btn(ui, "⠿", true, None)
+                                .on_hover_text("Thu gọn thanh chức năng")
+                                .clicked()
+                        {
+                            self.fullscreen_sidebar_expanded = false;
+                        }
 
-                            if sidebar_btn(ui, "✕", false, Some(Color32::from_rgb(248, 113, 113)))
-                                .on_hover_text("Đóng ứng dụng")
+                        // In Fullscreen, `✕` restores back to floating window instead of closing the app!
+                        if stats.is_fullscreen {
+                            if sidebar_btn(ui, "✕", false, Some(Color32::from_rgb(226, 232, 240)))
+                                .on_hover_text("Thu nhỏ về cửa sổ nổi (F11)")
                                 .clicked()
                             {
-                                actions.close_app = true;
+                                actions.toggle_fullscreen = true;
                             }
+                        } else if sidebar_btn(ui, "✕", false, Some(Color32::from_rgb(248, 113, 113)))
+                            .on_hover_text("Đóng ứng dụng")
+                            .clicked()
+                        {
+                            actions.close_app = true;
+                        }
                             if sidebar_btn(ui, "—", false, None)
                                 .on_hover_text("Thu nhỏ xuống Taskbar")
                                 .clicked()
                             {
                                 actions.minimize_window = true;
+                            }
+                            if stats.connected || stats.ble_clients > 0 {
+                                if sidebar_btn(
+                                    ui,
+                                    "⏏",
+                                    false,
+                                    Some(Color32::from_rgb(251, 191, 36)),
+                                )
+                                .on_hover_text(
+                                    "Ngắt kết nối AirPlay & Bluetooth hiện tại để chuyển sang thiết bị mới (Ctrl+D)",
+                                )
+                                .clicked()
+                                {
+                                    actions.switch_new_device = true;
+                                }
                             }
 
                             ui.separator();
@@ -493,25 +586,48 @@ impl SettingsUi {
                                 actions.config_changed = true;
                             }
 
+                            let plus_tip = if stats.is_fullscreen {
+                                "Phóng to hình ảnh (Ctrl + =)"
+                            } else {
+                                "Phóng to khung máy (Ctrl + =)"
+                            };
                             if sidebar_btn(ui, "+", false, None)
-                                .on_hover_text("Phóng to khung máy (Ctrl + =)")
+                                .on_hover_text(plus_tip)
                                 .clicked()
                             {
-                                cfg.window_scale = (cfg.window_scale + 0.10).clamp(0.60, 1.40);
-                                actions.layout_changed = true;
-                                actions.config_changed = true;
+                                if stats.is_fullscreen {
+                                    actions.fullscreen_zoom_in = true;
+                                } else {
+                                    cfg.window_scale = (cfg.window_scale + 0.10).clamp(0.60, 1.40);
+                                    actions.layout_changed = true;
+                                    actions.config_changed = true;
+                                }
                             }
+                            let minus_tip = if stats.is_fullscreen {
+                                "Thu nhỏ hình ảnh (Ctrl + -)"
+                            } else {
+                                "Thu nhỏ khung máy (Ctrl + -)"
+                            };
                             if sidebar_btn(ui, "−", false, None)
-                                .on_hover_text("Thu nhỏ khung máy (Ctrl + -)")
+                                .on_hover_text(minus_tip)
                                 .clicked()
                             {
-                                cfg.window_scale = (cfg.window_scale - 0.10).clamp(0.60, 1.40);
-                                actions.layout_changed = true;
-                                actions.config_changed = true;
+                                if stats.is_fullscreen {
+                                    actions.fullscreen_zoom_out = true;
+                                } else {
+                                    cfg.window_scale = (cfg.window_scale - 0.10).clamp(0.60, 1.40);
+                                    actions.layout_changed = true;
+                                    actions.config_changed = true;
+                                }
                             }
 
-                            if sidebar_btn(ui, "⛶", false, None)
-                                .on_hover_text("Toàn màn hình (F11)")
+                            let fs_tip = if stats.is_fullscreen {
+                                "Thu nhỏ về cửa sổ nổi (F11)"
+                            } else {
+                                "Toàn màn hình (F11)"
+                            };
+                            if sidebar_btn(ui, "⛶", stats.is_fullscreen, None)
+                                .on_hover_text(fs_tip)
                                 .clicked()
                             {
                                 actions.toggle_fullscreen = true;
@@ -548,13 +664,28 @@ impl SettingsUi {
         ui.spacing_mut().item_spacing.y = 7.5;
 
         // --- Section A: Remote Control via BLE HID (0x1812) ---
-        ui.label(
-            RichText::new("Điều khiển Bluetooth HID")
-                .size(12.8)
-                .strong()
-                .color(Color32::from_rgb(220, 228, 242)),
-        );
-        if stats.ble_clients > 0 {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Điều khiển Bluetooth HID")
+                    .size(12.8)
+                    .strong()
+                    .color(Color32::from_rgb(220, 228, 242)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.checkbox(&mut cfg.ble_hid_enabled, "Bật").changed() {
+                    actions.ble_hid_changed = true;
+                    actions.config_changed = true;
+                }
+            });
+        });
+
+        if !cfg.ble_hid_enabled {
+            ui.label(
+                RichText::new("○ Đang tắt dịch vụ Bluetooth HID (chế độ chỉ xem an toàn).")
+                    .size(11.5)
+                    .color(Color32::from_rgb(154, 165, 184)),
+            );
+        } else if stats.ble_clients > 0 {
             let dev = if stats.ble_device_names.is_empty() {
                 "Thiết bị Apple"
             } else {
@@ -562,15 +693,33 @@ impl SettingsUi {
             };
             ui.label(
                 RichText::new(format!(
-                    "● Đang kết nối Bluetooth HID với: {dev}\nNhấn Ctrl+G (hoặc nút 🖱) để điều khiển · Esc thoát · F2 hiện/ẩn phím ảo."
+                    "● Đang kết nối với: {dev}\nNhấn Ctrl+G để điều khiển · Esc thoát · F2 phím ảo."
                 ))
                 .size(11.5)
                 .color(Color32::from_rgb(74, 222, 128)),
             );
+            if stats.ble_mouse_clients == 0 && stats.ble_keyboard_clients > 0 {
+                ui.label(
+                    RichText::new(
+                        "Đã kết nối phím — bật AssistiveTouch trên iPhone để hiện con trỏ chuột.",
+                    )
+                    .size(11.2)
+                    .color(Color32::from_rgb(250, 204, 21)),
+                );
+            }
+        } else if stats.ble_pairing_secs > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "● Đang mở ghép đôi BLE HID ({}s) — Trên iPhone/iPad mở Cài đặt → Bluetooth → chọn tên PC để ghép đôi.",
+                    stats.ble_pairing_secs
+                ))
+                .size(11.5)
+                .color(Color32::from_rgb(96, 165, 250)),
+            );
         } else if stats.ble_advertising {
             ui.label(
                 RichText::new(
-                    "○ Dùng kết nối Bluetooth gốc của Windows (không tạo thêm Bluetooth phụ): vào Cài đặt Bluetooth Windows → Thêm thiết bị → chọn iPad/iPhone.",
+                    "○ Bấm nút bên dưới để mở ghép đôi BLE HID 60s (sau khi ghép đôi 1 lần từ iPhone/iPad sẽ tự kết nối lại).",
                 )
                 .size(11.5)
                 .color(Color32::from_rgb(154, 165, 184)),
@@ -583,9 +732,46 @@ impl SettingsUi {
             );
         }
 
-        if ui.button("⚙ Mở Cài đặt Bluetooth gốc Windows").clicked() {
-            actions.open_windows_bluetooth = true;
-        }
+        ui.horizontal_wrapped(|ui| {
+            if stats.ble_clients > 0 {
+                if ui
+                    .button(RichText::new("Ngắt Bluetooth").color(Color32::from_rgb(248, 113, 113)))
+                    .on_hover_text("Ngắt kết nối điều khiển Bluetooth với thiết bị hiện tại")
+                    .clicked()
+                {
+                    actions.disconnect_ble = true;
+                }
+                if ui
+                    .button("Đổi máy mới (60s)")
+                    .on_hover_text("Ngắt thiết bị Bluetooth hiện tại và mở ghép đôi 60s cho iPhone/iPad khác")
+                    .clicked()
+                {
+                    actions.switch_new_device = true;
+                }
+            } else {
+                let pair_label = if stats.ble_pairing_secs > 0 {
+                    format!("Đang mở ghép đôi ({}s)", stats.ble_pairing_secs)
+                } else {
+                    "Ghép đôi máy mới (60s)".to_string()
+                };
+                if ui
+                    .add_enabled(cfg.ble_hid_enabled, egui::Button::new(pair_label))
+                    .clicked()
+                {
+                    actions.start_ble_pairing = true;
+                }
+                if stats.ble_has_muted
+                    && ui
+                        .add_enabled(cfg.ble_hid_enabled, egui::Button::new("Kết nối lại máy cũ"))
+                        .clicked()
+                {
+                    actions.reconnect_ble = true;
+                }
+            }
+            if ui.button("BT Windows").clicked() {
+                actions.open_windows_bluetooth = true;
+            }
+        });
 
         ui.horizontal(|ui| {
             ui.label("Tốc độ chuột");
@@ -596,8 +782,28 @@ impl SettingsUi {
                 actions.config_changed = true;
             }
             ui.label(format!("{:.1}×", cfg.mouse_sensitivity));
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Tốc độ cuộn ");
+            if ui
+                .add(egui::Slider::new(&mut cfg.scroll_sensitivity, 0.3..=3.0).show_value(false))
+                .changed()
+            {
+                actions.config_changed = true;
+            }
+            ui.label(format!("{:.1}×", cfg.scroll_sensitivity));
+        });
+
+        ui.horizontal(|ui| {
             if ui
                 .checkbox(&mut cfg.natural_scroll, "Cuộn tự nhiên")
+                .changed()
+            {
+                actions.config_changed = true;
+            }
+            if ui
+                .checkbox(&mut cfg.map_ctrl_to_cmd, "Ctrl → ⌘ Command")
                 .changed()
             {
                 actions.config_changed = true;
@@ -607,12 +813,29 @@ impl SettingsUi {
         ui.separator();
 
         // --- Section B: AirPlay Device & Video Quality ---
-        ui.label(
-            RichText::new("Thiết bị & Hình ảnh (NVDEC)")
-                .size(12.8)
-                .strong()
-                .color(Color32::from_rgb(220, 228, 242)),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Thiết bị & Hình ảnh (NVDEC)")
+                    .size(12.8)
+                    .strong()
+                    .color(Color32::from_rgb(220, 228, 242)),
+            );
+            if stats.connected {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button(
+                            RichText::new("Ngắt AirPlay")
+                                .size(11.5)
+                                .color(Color32::from_rgb(248, 113, 113)),
+                        )
+                        .on_hover_text("Ngắt phản chiếu màn hình AirPlay hiện tại để kết nối thiết bị khác")
+                        .clicked()
+                    {
+                        actions.disconnect_airplay = true;
+                    }
+                });
+            }
+        });
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.draft_name)

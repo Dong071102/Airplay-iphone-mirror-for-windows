@@ -16,7 +16,7 @@ use crate::control::ble_hid::{
 };
 use crate::control::keymap::{keycode_to_hid_usage, modifiers_to_hid, MOD_LGUI};
 use crate::discovery::AirPlayDiscovery;
-use crate::protocol::rtsp::{run_rtsp_server, MediaHooks, StreamKeys};
+use crate::protocol::rtsp::{run_rtsp_server, MediaHooks, RtspControl, StreamKeys};
 use crate::ui::egui_d3d11::EguiD3D11Painter;
 use crate::ui::layout::DeviceShellLayout;
 use crate::ui::settings::{HudToast, SettingsUi, StreamStats};
@@ -138,110 +138,126 @@ fn spawn_nvdec_decoder_thread(
             // never feed P-frames until an IDR keyframe arrives (prevents dark/ghostly torn frames!).
             let mut awaiting_idr = true;
 
-            while let Ok(pkt) = video_rx.recv() {
-                match pkt {
-                    VideoPacket::Config {
-                        session_id,
-                        codec,
-                        annex_b: _,
-                        width,
-                        height,
-                    } => {
-                        if session_id < current_session_id {
-                            continue;
-                        }
-                        let is_new_session = session_id > current_session_id;
-                        current_session_id = session_id;
-                        awaiting_idr = true;
+            while let Ok(first_pkt) = video_rx.recv() {
+                let mut newest_frame: Option<DecodedGpuFrame> = None;
+                let mut decoded_inc: u64 = 0;
+                let mut wake_needed = false;
 
-                        if let Ok(mut out) = shared_out.lock() {
-                            out.connected = true;
-                            if is_new_session {
-                                out.latest_frame = None;
-                            }
-                        }
+                let mut cur_pkt = Some(first_pkt);
+                while let Some(pkt) = cur_pkt {
+                    match pkt {
+                        VideoPacket::Config {
+                            session_id,
+                            codec,
+                            annex_b: _,
+                            width,
+                            height,
+                        } => {
+                            if session_id >= current_session_id {
+                                let is_new_session = session_id > current_session_id;
+                                current_session_id = session_id;
+                                awaiting_idr = true;
 
-                        // Reuse and flush existing MFT if waking up on the same session & resolution!
-                        let needs_recreate = match &decoder {
-                            None => true,
-                            Some(dec) => is_new_session || dec.dimensions() != (width, height),
-                        };
-
-                        if needs_recreate {
-                            decoder = None;
-                            match HardwareVideoDecoder::new(&d3d_device, codec, width, height) {
-                                Ok(dec) => decoder = Some(dec),
-                                Err(err) => {
-                                    warn!(%err, "Failed to initialize NVDEC HardwareVideoDecoder")
-                                }
-                            }
-                        } else if let Some(dec) = decoder.as_mut() {
-                            dec.flush();
-                        }
-                        let _ = wakeup_proxy.send_event(());
-                    }
-                    VideoPacket::Frame {
-                        session_id,
-                        annex_b,
-                        pts_100ns,
-                        width,
-                        height,
-                        is_idr,
-                    } => {
-                        if session_id < current_session_id {
-                            continue;
-                        }
-                        if session_id > current_session_id {
-                            current_session_id = session_id;
-                            awaiting_idr = true;
-                        }
-                        if awaiting_idr {
-                            if !is_idr {
-                                // Drop orphaned non-IDR P-frame; wait for clean SPS+PPS+IDR keyframe!
-                                continue;
-                            }
-                            awaiting_idr = false;
-                        }
-
-                        if let Some(dec) = decoder.as_mut() {
-                            dec.set_visible_size(width, height);
-                            match dec.decode(&annex_b, pts_100ns) {
-                                Ok(mut frames) => {
-                                    if let Some(newest) = frames.pop() {
-                                        let count_inc = (frames.len() + 1) as u64;
-                                        if let Ok(mut out) = shared_out.lock() {
-                                            out.connected = true;
-                                            out.latest_frame = Some(newest);
-                                            out.decoded_count += count_inc;
-                                        }
-                                        // Wake Win32 main loop in <20µs via PostMessageW for immediate Present(0)!
-                                        let _ = wakeup_proxy.send_event(());
+                                if let Ok(mut out) = shared_out.lock() {
+                                    out.connected = true;
+                                    if is_new_session {
+                                        out.latest_frame = None;
                                     }
                                 }
-                                Err(err) => {
-                                    warn!(%err, "Hardware video decode error; waiting for next IDR");
+
+                                let needs_recreate = match &decoder {
+                                    None => true,
+                                    Some(dec) => is_new_session || dec.dimensions() != (width, height),
+                                };
+
+                                if needs_recreate {
+                                    decoder = None;
+                                    match HardwareVideoDecoder::new(&d3d_device, codec, width, height) {
+                                        Ok(dec) => decoder = Some(dec),
+                                        Err(err) => {
+                                            warn!(%err, "Failed to initialize NVDEC HardwareVideoDecoder")
+                                        }
+                                    }
+                                } else if let Some(dec) = decoder.as_mut() {
                                     dec.flush();
+                                }
+                                wake_needed = true;
+                            }
+                        }
+                        VideoPacket::Frame {
+                            session_id,
+                            annex_b,
+                            pts_100ns,
+                            width,
+                            height,
+                            is_idr,
+                        } => {
+                            if session_id >= current_session_id {
+                                if session_id > current_session_id {
+                                    current_session_id = session_id;
                                     awaiting_idr = true;
+                                }
+                                let can_decode = if awaiting_idr {
+                                    if is_idr {
+                                        awaiting_idr = false;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    true
+                                };
+
+                                if can_decode {
+                                    if let Some(dec) = decoder.as_mut() {
+                                        dec.set_visible_size(width, height);
+                                        match dec.decode(&annex_b, pts_100ns) {
+                                            Ok(mut frames) => {
+                                                if let Some(newest) = frames.pop() {
+                                                    decoded_inc += (frames.len() + 1) as u64;
+                                                    newest_frame = Some(newest);
+                                                    wake_needed = true;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                warn!(%err, "Hardware video decode error; waiting for next IDR");
+                                                dec.flush();
+                                                awaiting_idr = true;
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
+                        VideoPacket::Disconnected { session_id } => {
+                            if session_id == current_session_id {
+                                if let Some(dec) = decoder.as_mut() {
+                                    dec.flush();
+                                }
+                                decoder = None;
+                                awaiting_idr = true;
+                                newest_frame = None;
+                                if let Ok(mut out) = shared_out.lock() {
+                                    out.connected = false;
+                                    out.latest_frame = None;
+                                }
+                                wake_needed = true;
+                            }
+                        }
                     }
-                    VideoPacket::Disconnected { session_id } => {
-                        // Ignore stale Disconnected events from preempted older devices!
-                        if session_id != current_session_id {
-                            continue;
-                        }
-                        if let Some(dec) = decoder.as_mut() {
-                            dec.flush();
-                        }
-                        decoder = None;
-                        awaiting_idr = true;
-                        if let Ok(mut out) = shared_out.lock() {
-                            out.connected = false;
-                            out.latest_frame = None;
-                        }
-                        let _ = wakeup_proxy.send_event(());
+                    // Conflate Wi-Fi frame bursts: decode all already-arrived packets before waking UI once!
+                    cur_pkt = video_rx.try_recv().ok();
+                }
+
+                if let Some(newest) = newest_frame {
+                    if let Ok(mut out) = shared_out.lock() {
+                        out.connected = true;
+                        out.latest_frame = Some(newest);
+                        out.decoded_count += decoded_inc;
                     }
+                }
+                if wake_needed {
+                    let _ = wakeup_proxy.send_event(());
                 }
             }
         })
@@ -255,6 +271,7 @@ struct AirPlayApp {
     discovery: Arc<Mutex<Option<AirPlayDiscovery>>>,
     audio_controls: AudioControls,
     ble_hid: BleHidController,
+    rtsp_control: RtspControl,
     video_rx: Option<Receiver<VideoPacket>>,
     video_out: Arc<Mutex<SharedVideoOutput>>,
     wakeup_proxy: EventLoopProxy<()>,
@@ -263,6 +280,8 @@ struct AirPlayApp {
     renderer: Option<D3D11Renderer>,
     egui_ctx: egui::Context,
     egui_painter: Option<EguiD3D11Painter>,
+    cached_capture_hud:
+        Option<((u32, u32, bool, bool, bool, bool, bool, u32, String), Vec<egui::ClippedPrimitive>)>,
     egui_events: Vec<egui::Event>,
     pointer_pos: egui::Pos2,
     modifiers: ModifiersState,
@@ -272,6 +291,7 @@ struct AirPlayApp {
     should_exit: bool,
     needs_redraw: bool,
     cursor_captured: bool,
+    captured_at: Option<Instant>,
     fullscreen_zoom: f32,
     fullscreen_pan: [f32; 2],
     panning_zoom: bool,
@@ -328,6 +348,36 @@ impl AirPlayApp {
             self.last_shell_logical = target;
             let _ = window.request_inner_size(LogicalSize::new(target.0 as f64, target.1 as f64));
         }
+    }
+
+    fn show_info_toast(&mut self, title: impl Into<String>, subtitle: Option<&str>) {
+        self.stats.control_toast = Some(HudToast::info(
+            title,
+            subtitle.map(ToString::to_string),
+            None,
+        ));
+        self.toast_until = Some(Instant::now() + Duration::from_millis(3200));
+        self.needs_redraw = true;
+    }
+
+    fn disconnect_for_new_device(&mut self) {
+        if self.cursor_captured {
+            self.set_cursor_captured(false);
+        }
+        let had_airplay = self.stats.connected;
+        let had_ble = self.ble_hid.connected_count() > 0;
+        if had_airplay {
+            self.rtsp_control.disconnect_active_session();
+        }
+        if had_ble {
+            self.ble_hid.disconnect_active_devices(Some(60));
+        } else {
+            self.ble_hid.start_pairing_window(60);
+        }
+        self.show_info_toast(
+            "Sẵn sàng cho thiết bị mới",
+            Some("Đã ngắt thiết bị cũ · Mở ghép đôi Bluetooth HID 60s"),
+        );
     }
 
     fn show_warning_toast(&mut self, title: impl Into<String>, subtitle: Option<&str>) {
@@ -449,10 +499,23 @@ impl AirPlayApp {
         };
 
         if captured {
-            if self.ble_hid.connected_count() == 0 {
+            if !self.cfg.ble_hid_enabled {
                 self.show_warning_toast(
-                    "Chưa kết nối Bluetooth HID",
-                    Some("Ghép đôi PC trong Cài đặt Bluetooth trên iPhone/iPad trước khi nhấn Ctrl+G"),
+                    "Điều khiển Bluetooth đang tắt",
+                    Some("Bật lại trong bảng Cài đặt để sử dụng Ctrl+G"),
+                );
+                if !self.settings_ui.open {
+                    self.settings_ui.open = true;
+                    let shell = self.current_shell_layout();
+                    self.sync_window_to_shell(&shell);
+                }
+                return;
+            }
+            if self.ble_hid.connected_count() == 0 {
+                self.ble_hid.start_pairing_window(60);
+                self.show_warning_toast(
+                    "Đang mở ghép đôi Bluetooth HID (60s)",
+                    Some("Mở Cài đặt → Bluetooth trên iPhone/iPad → chọn tên PC để ghép đôi điều khiển"),
                 );
                 if !self.settings_ui.open {
                     self.settings_ui.open = true;
@@ -472,9 +535,15 @@ impl AirPlayApp {
             self.pin_cursor_to_opaque_screen_center();
             window.set_cursor_visible(false);
             self.cursor_captured = true;
+            self.captured_at = Some(Instant::now());
+            // Clear any residual Ctrl/G state from the Ctrl+G hotkey so no modifier sticks on iOS/iPadOS
+            self.pressed_hid_keys.clear();
+            self.ble_hid.send_keyboard_report(0, [0; 6]);
             self.stats.control_toast = None;
             self.toast_until = None;
-            self.ble_hid.reveal_pointer_on_capture();
+            if self.ble_hid.mouse_connected_count() > 0 {
+                self.ble_hid.reveal_pointer_on_capture();
+            }
             self.needs_redraw = true;
             info!("Entered BLE HID Remote Control cursor capture mode (Ctrl+G)");
         } else {
@@ -482,6 +551,7 @@ impl AirPlayApp {
             let _ = window.set_cursor_grab(CursorGrabMode::None);
             window.set_cursor_visible(true);
             self.cursor_captured = false;
+            self.captured_at = None;
             self.pressed_hid_keys.clear();
             self.ble_hid.release_all();
             self.needs_redraw = true;
@@ -492,6 +562,10 @@ impl AirPlayApp {
     fn sync_latest_gpu_frame(&mut self) {
         self.stats.ble_advertising = self.ble_hid.is_advertising();
         self.stats.ble_clients = self.ble_hid.connected_count();
+        self.stats.ble_mouse_clients = self.ble_hid.mouse_connected_count();
+        self.stats.ble_keyboard_clients = self.ble_hid.keyboard_connected_count();
+        self.stats.ble_pairing_secs = self.ble_hid.pairing_remaining_secs();
+        self.stats.ble_has_muted = self.ble_hid.has_muted_devices();
         self.stats.ble_device_names = self.ble_hid.connected_device_names();
         self.stats.cursor_captured = self.cursor_captured;
         self.stats.is_fullscreen = self
@@ -590,34 +664,79 @@ impl AirPlayApp {
         let _ = renderer.resize(physical.width, physical.height);
         let (win_w, win_h) = renderer.window_size();
         let is_fullscreen = self.stats.is_fullscreen;
+        self.stats.fullscreen_video_overlaps_sidebar =
+            if is_fullscreen && self.stats.connected && self.stats.video_width > 0 {
+                let (vp, _, _) = renderer.fullscreen_zoom_metrics(self.fullscreen_zoom);
+                let video_right_pt = (vp.TopLeftX + vp.Width) / ppp;
+                let video_top_pt = vp.TopLeftY / ppp;
+                let sidebar_left_pt = (win_w as f32 / ppp) - 68.0;
+                video_right_pt >= sidebar_left_pt && video_top_pt <= 510.0
+            } else {
+                false
+            };
         let needs_ui = self.settings_ui.needs_render(&self.cfg, &self.stats);
 
         let mut ui_actions = None;
-        let mut paint_data = None;
+        let mut paint_data: Option<(egui::TexturesDelta, Vec<egui::ClippedPrimitive>)> = None;
+
+        // Fast-path during active Ctrl+G remote control: reuse cached static capture HUD mesh
+        // so 60fps video frames skip full egui layout/font-shaping/tessellation on the RawInput thread!
+        let can_use_hud_cache = self.cursor_captured
+            && !self.settings_ui.open
+            && self.stats.control_toast.is_none()
+            && self.egui_events.is_empty();
 
         if needs_ui {
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(win_w as f32 / ppp, win_h as f32 / ppp),
-                )),
-                time: Some(self.start_time.elapsed().as_secs_f64()),
-                events: std::mem::take(&mut self.egui_events),
-                ..Default::default()
+            let cache_key = (
+                win_w,
+                win_h,
+                is_fullscreen,
+                self.stats.fullscreen_video_overlaps_sidebar,
+                self.settings_ui.is_fullscreen_sidebar_expanded(),
+                self.cfg.show_sidebar,
+                self.cfg.audio_enabled,
+                self.stats.fps.round() as u32,
+                self.stats.ble_device_names.clone(),
+            );
+            let cached_hit = if can_use_hud_cache {
+                self.cached_capture_hud
+                    .as_ref()
+                    .filter(|(k, _)| *k == cache_key)
+                    .map(|(_, prims)| prims.clone())
+            } else {
+                None
             };
 
-            let full_output = self.egui_ctx.run(raw_input, |ctx| {
-                ui_actions = Some(self.settings_ui.build(ctx, &mut self.cfg, &self.stats, &shell));
-            });
-            if full_output
-                .viewport_output
-                .get(&egui::ViewportId::ROOT)
-                .is_some_and(|v| v.repaint_delay.is_zero())
-            {
-                self.needs_redraw = true;
+            if let Some(prims) = cached_hit {
+                paint_data = Some((egui::TexturesDelta::default(), prims));
+            } else {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(win_w as f32 / ppp, win_h as f32 / ppp),
+                    )),
+                    time: Some(self.start_time.elapsed().as_secs_f64()),
+                    events: std::mem::take(&mut self.egui_events),
+                    ..Default::default()
+                };
+
+                let full_output = self.egui_ctx.run(raw_input, |ctx| {
+                    ui_actions =
+                        Some(self.settings_ui.build(ctx, &mut self.cfg, &self.stats, &shell));
+                });
+                if full_output
+                    .viewport_output
+                    .get(&egui::ViewportId::ROOT)
+                    .is_some_and(|v| v.repaint_delay.is_zero())
+                {
+                    self.needs_redraw = true;
+                }
+                let primitives = self.egui_ctx.tessellate(full_output.shapes, ppp);
+                if can_use_hud_cache && full_output.textures_delta.is_empty() {
+                    self.cached_capture_hud = Some((cache_key, primitives.clone()));
+                }
+                paint_data = Some((full_output.textures_delta, primitives));
             }
-            let primitives = self.egui_ctx.tessellate(full_output.shapes, ppp);
-            paint_data = Some((full_output.textures_delta, primitives));
         } else {
             self.egui_events.clear();
         }
@@ -716,6 +835,49 @@ impl AirPlayApp {
                 .creation_flags(CREATE_NO_WINDOW)
                 .spawn();
         }
+        if actions.ble_hid_changed {
+            self.ble_hid.set_enabled(self.cfg.ble_hid_enabled);
+            if !self.cfg.ble_hid_enabled && self.cursor_captured {
+                self.set_cursor_captured(false);
+            }
+        }
+        if actions.start_ble_pairing {
+            self.ble_hid.start_pairing_window(60);
+            self.show_warning_toast(
+                "Đang mở ghép đôi Bluetooth HID (60s)",
+                Some("Mở Cài đặt → Bluetooth trên iPhone/iPad → chọn tên PC để ghép đôi"),
+            );
+        }
+        if actions.disconnect_airplay {
+            if self.cursor_captured {
+                self.set_cursor_captured(false);
+            }
+            self.rtsp_control.disconnect_active_session();
+            self.show_info_toast(
+                "Đã ngắt kết nối AirPlay",
+                Some("Sẵn sàng nhận phản chiếu từ iPhone/iPad khác"),
+            );
+        }
+        if actions.disconnect_ble {
+            if self.cursor_captured {
+                self.set_cursor_captured(false);
+            }
+            self.ble_hid.disconnect_active_devices(None);
+            self.show_info_toast(
+                "Đã ngắt Bluetooth HID",
+                Some("Có thể ghép đôi máy mới hoặc bấm Kết nối lại máy cũ trong Cài đặt"),
+            );
+        }
+        if actions.reconnect_ble {
+            self.ble_hid.reconnect_muted_devices();
+            self.show_info_toast(
+                "Đang kết nối lại Bluetooth HID",
+                Some("Cho phép thiết bị đã ngắt trước đó kết nối lại"),
+            );
+        }
+        if actions.switch_new_device {
+            self.disconnect_for_new_device();
+        }
         if actions.audio_changed {
             self.audio_controls.set_enabled(self.cfg.audio_enabled);
             self.audio_controls.set_volume(self.cfg.audio_volume);
@@ -731,6 +893,12 @@ impl AirPlayApp {
         }
         if actions.toggle_fullscreen {
             self.toggle_fullscreen();
+        }
+        if actions.fullscreen_zoom_in {
+            self.apply_fullscreen_zoom(1.15);
+        }
+        if actions.fullscreen_zoom_out {
+            self.apply_fullscreen_zoom(1.0 / 1.15);
         }
         if actions.layout_changed {
             let shell = self.current_shell_layout();
@@ -824,15 +992,19 @@ impl AirPlayApp {
     }
 
     fn emit_current_hid_keyboard_state(&self) {
-        let mut hid_mods = modifiers_to_hid(self.modifiers);
-        if self.modifiers.control_key() {
-            hid_mods = (hid_mods & !0x01) | MOD_LGUI;
-        }
+        let hid_mods = modifiers_to_hid(self.modifiers, self.cfg.map_ctrl_to_cmd);
         let mut keys = [0u8; 6];
         for (i, &k) in self.pressed_hid_keys.iter().take(6).enumerate() {
             keys[i] = k;
         }
         self.ble_hid.send_keyboard_report(hid_mods, keys);
+    }
+}
+
+impl Drop for AirPlayApp {
+    fn drop(&mut self) {
+        Self::release_os_cursor_clip();
+        self.ble_hid.release_all();
     }
 }
 
@@ -916,7 +1088,22 @@ impl ApplicationHandler for AirPlayApp {
         if !self.cursor_captured {
             return;
         }
+        if let Some(w) = &self.window {
+            if !w.has_focus() {
+                return;
+            }
+        }
+        // Ignore synthetic cursor-warp motion immediately after entering Ctrl+G
+        if let Some(t) = self.captured_at {
+            if t.elapsed() < Duration::from_millis(45) {
+                return;
+            }
+        }
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            // Reject non-finite or huge absolute-coordinate spikes from virtual HID drivers
+            if !dx.is_finite() || !dy.is_finite() || dx.abs() > 400.0 || dy.abs() > 400.0 {
+                return;
+            }
             let sens = self.cfg.mouse_sensitivity;
             self.ble_hid
                 .add_mouse_delta((dx as f32) * sens, (dy as f32) * sens);
@@ -948,6 +1135,9 @@ impl ApplicationHandler for AirPlayApp {
             WindowEvent::Resized(size) => {
                 if let Some(r) = self.renderer.as_mut() {
                     let _ = r.resize(size.width, size.height);
+                }
+                if self.cursor_captured {
+                    self.pin_cursor_to_opaque_screen_center();
                 }
                 self.needs_redraw = true;
             }
@@ -1018,6 +1208,11 @@ impl ApplicationHandler for AirPlayApp {
                 // drag inside screen when zoomed (> 100%) to pan.
                 if self.stats.is_fullscreen && button == MouseButton::Left {
                     if state == ElementState::Pressed && !self.egui_ctx.is_pointer_over_area() {
+                        if self.settings_ui.is_fullscreen_sidebar_expanded() && !self.settings_ui.open
+                        {
+                            self.settings_ui.collapse_fullscreen_sidebar();
+                            self.needs_redraw = true;
+                        }
                         let px = self.pointer_pos.x;
                         let py = self.pointer_pos.y;
                         let inside_video = self.renderer.as_ref().is_some_and(|r| {
@@ -1087,9 +1282,12 @@ impl ApplicationHandler for AirPlayApp {
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 if self.cursor_captured {
+                    let s = self.cfg.scroll_sensitivity;
                     let (raw_x, raw_y) = match delta {
-                        MouseScrollDelta::LineDelta(x, y) => (x * 3.0, y * 3.0),
-                        MouseScrollDelta::PixelDelta(p) => ((p.x as f32) / 12.0, (p.y as f32) / 12.0),
+                        MouseScrollDelta::LineDelta(x, y) => (x * 3.0 * s, y * 3.0 * s),
+                        MouseScrollDelta::PixelDelta(p) => {
+                            ((p.x as f32) / 10.0 * s, (p.y as f32) / 10.0 * s)
+                        }
                     };
                     let (pan_h, scroll_v) = if self.cfg.natural_scroll {
                         (raw_x, -raw_y)
@@ -1127,6 +1325,7 @@ impl ApplicationHandler for AirPlayApp {
                         logical_key,
                         physical_key,
                         state,
+                        repeat,
                         text,
                         ..
                     },
@@ -1138,6 +1337,12 @@ impl ApplicationHandler for AirPlayApp {
 
                 if pressed {
                     if matches!(logical_key, Key::Named(NamedKey::Escape)) && self.cursor_captured {
+                        self.set_cursor_captured(false);
+                        return;
+                    }
+                    // Prevent Alt+Tab from leaking to iPad/iPhone before Windows switches focus
+                    if alt && matches!(logical_key, Key::Named(NamedKey::Tab)) && self.cursor_captured
+                    {
                         self.set_cursor_captured(false);
                         return;
                     }
@@ -1157,8 +1362,10 @@ impl ApplicationHandler for AirPlayApp {
                     let is_key_g = matches!(physical_key, PhysicalKey::Code(KeyCode::KeyG))
                         || matches!(&logical_key, Key::Character(c) if c.eq_ignore_ascii_case("g"));
                     if ctrl && is_key_g {
-                        let target = !self.cursor_captured;
-                        self.set_cursor_captured(target);
+                        if !repeat {
+                            let target = !self.cursor_captured;
+                            self.set_cursor_captured(target);
+                        }
                         return;
                     }
                 }
@@ -1166,6 +1373,10 @@ impl ApplicationHandler for AirPlayApp {
                 if self.cursor_captured {
                     if pressed && matches!(logical_key, Key::Named(NamedKey::F11)) {
                         self.toggle_fullscreen();
+                        return;
+                    }
+                    // Drop Windows auto-repeat frames: iOS/iPadOS handles key-repeat natively!
+                    if pressed && repeat {
                         return;
                     }
                     self.forward_hid_keyboard_event(physical_key, pressed);
@@ -1180,6 +1391,9 @@ impl ApplicationHandler for AirPlayApp {
                 match &logical_key {
                     Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
                     Key::Named(NamedKey::Enter) if alt => self.toggle_fullscreen(),
+                    Key::Character(c) if ctrl && c.eq_ignore_ascii_case("d") => {
+                        self.disconnect_for_new_device();
+                    }
                     Key::Character(c) if ctrl && c.eq_ignore_ascii_case("b") => {
                         self.cfg.show_sidebar = !self.cfg.show_sidebar;
                         let shell = self.current_shell_layout();
@@ -1304,6 +1518,8 @@ impl ApplicationHandler for AirPlayApp {
         // Check periodic status updates (BLE connection badge, toast timeout, startup warning)
         if self.ble_hid.connected_count() != self.stats.ble_clients
             || self.ble_hid.is_advertising() != self.stats.ble_advertising
+            || self.ble_hid.pairing_remaining_secs() != self.stats.ble_pairing_secs
+            || self.ble_hid.has_muted_devices() != self.stats.ble_has_muted
         {
             self.needs_redraw = true;
         }
@@ -1434,19 +1650,28 @@ fn main() -> Result<()> {
         }
     };
 
-    let ble_hid = BleHidController::start();
+    // Always release OS ClipCursor even if an unexpected panic occurs while captured
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        AirPlayApp::release_os_cursor_clip();
+        prev_hook(info);
+    }));
+
+    let ble_hid = BleHidController::start(cfg.ble_hid_enabled);
     let (video_tx, video_rx) = mpsc::sync_channel::<VideoPacket>(180);
 
-    let hooks = Arc::new(AppMediaHooks {
+    let hooks: Arc<dyn MediaHooks> = Arc::new(AppMediaHooks {
         video_tx,
         audio_player,
         audio_task: Mutex::new(None),
         active_audio_session: AtomicU64::new(0),
     });
+    let rtsp_control = RtspControl::new(hooks);
 
     let startup_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let startup_err_net = startup_error.clone();
     let rt_cfg = shared_cfg.clone();
+    let rt_ctrl = rtsp_control.clone();
     std::thread::Builder::new()
         .name("airplay-net".into())
         .spawn(move || {
@@ -1455,11 +1680,11 @@ fn main() -> Result<()> {
                 .build()
                 .expect("Failed to create Tokio runtime");
             rt.block_on(async move {
-                if let Err(err) = run_rtsp_server(rt_cfg, signing_key, hooks).await {
+                if let Err(err) = run_rtsp_server(rt_cfg, signing_key, rt_ctrl).await {
                     warn!(%err, "RTSP server exited with error");
                     if let Ok(mut g) = startup_err_net.lock() {
                         *g = Some(
-                            "⚠ Cổng 7000 đang bận (có bản AirPlay khác đang chạy nền)! Hãy đóng bản cũ trước.".to_string(),
+                            "Cổng 7000 đang bận (có bản AirPlay khác đang chạy nền). Hãy đóng bản cũ trước.".to_string(),
                         );
                     }
                 }
@@ -1477,6 +1702,7 @@ fn main() -> Result<()> {
         discovery,
         audio_controls,
         ble_hid,
+        rtsp_control,
         video_rx: Some(video_rx),
         video_out: Arc::new(Mutex::new(SharedVideoOutput::default())),
         wakeup_proxy,
@@ -1484,6 +1710,7 @@ fn main() -> Result<()> {
         renderer: None,
         egui_ctx: egui::Context::default(),
         egui_painter: None,
+        cached_capture_hud: None,
         egui_events: Vec::new(),
         pointer_pos: egui::Pos2::ZERO,
         modifiers: ModifiersState::empty(),
@@ -1492,6 +1719,7 @@ fn main() -> Result<()> {
         should_exit: false,
         needs_redraw: true,
         cursor_captured: false,
+        captured_at: None,
         fullscreen_zoom: 1.0,
         fullscreen_pan: [0.0, 0.0],
         panning_zoom: false,

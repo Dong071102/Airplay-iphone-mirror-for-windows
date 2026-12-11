@@ -81,6 +81,15 @@ pub struct AppConfig {
     /// Floating device frame zoom scale (0.60 ..= 1.40)
     #[serde(default = "default_window_scale")]
     pub window_scale: f32,
+    /// Enable/disable BLE HID 0x1812 peripheral service (security kill-switch)
+    #[serde(default = "default_ble_hid_enabled")]
+    pub ble_hid_enabled: bool,
+    /// Map Windows Ctrl to Apple Command (⌘) for familiar Ctrl+C/V/A/Z shortcuts on iPadOS/iOS
+    #[serde(default = "default_map_ctrl_to_cmd")]
+    pub map_ctrl_to_cmd: bool,
+    /// BLE HID scroll wheel / touchpad pan sensitivity multiplier (0.3 ..= 3.0)
+    #[serde(default = "default_scroll_sensitivity")]
+    pub scroll_sensitivity: f32,
 }
 
 fn default_sharpness() -> f32 {
@@ -107,6 +116,18 @@ fn default_window_scale() -> f32 {
     1.0
 }
 
+fn default_ble_hid_enabled() -> bool {
+    true
+}
+
+fn default_map_ctrl_to_cmd() -> bool {
+    true
+}
+
+fn default_scroll_sensitivity() -> f32 {
+    1.0
+}
+
 impl Default for AppConfig {
     fn default() -> Self {
         let host = std::env::var("COMPUTERNAME")
@@ -129,6 +150,9 @@ impl Default for AppConfig {
             natural_scroll: default_natural_scroll(),
             show_sidebar: default_show_sidebar(),
             window_scale: default_window_scale(),
+            ble_hid_enabled: default_ble_hid_enabled(),
+            map_ctrl_to_cmd: default_map_ctrl_to_cmd(),
+            scroll_sensitivity: default_scroll_sensitivity(),
         }
     }
 }
