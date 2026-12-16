@@ -512,6 +512,23 @@ impl AirPlayApp {
                 return;
             }
             if self.ble_hid.connected_count() == 0 {
+                if !self.ble_hid.is_advertising() {
+                    let diag = self.ble_hid.diagnostic_note();
+                    self.show_warning_toast(
+                        "Bluetooth HID chưa khả dụng trên máy này",
+                        Some(if diag.is_empty() {
+                            "Kiểm tra Bluetooth Windows hoặc gắn USB Bluetooth 5.0+"
+                        } else {
+                            diag.as_str()
+                        }),
+                    );
+                    if !self.settings_ui.open {
+                        self.settings_ui.open = true;
+                        let shell = self.current_shell_layout();
+                        self.sync_window_to_shell(&shell);
+                    }
+                    return;
+                }
                 self.ble_hid.start_pairing_window(60);
                 self.show_warning_toast(
                     "Đang mở ghép đôi Bluetooth HID (60s)",
@@ -567,6 +584,8 @@ impl AirPlayApp {
         self.stats.ble_pairing_secs = self.ble_hid.pairing_remaining_secs();
         self.stats.ble_has_muted = self.ble_hid.has_muted_devices();
         self.stats.ble_device_names = self.ble_hid.connected_device_names();
+        self.stats.ble_diagnostic = self.ble_hid.diagnostic_note();
+        self.stats.audio_device_ready = self.audio_controls.is_device_ready();
         self.stats.cursor_captured = self.cursor_captured;
         self.stats.is_fullscreen = self
             .window
@@ -1520,6 +1539,7 @@ impl ApplicationHandler for AirPlayApp {
             || self.ble_hid.is_advertising() != self.stats.ble_advertising
             || self.ble_hid.pairing_remaining_secs() != self.stats.ble_pairing_secs
             || self.ble_hid.has_muted_devices() != self.stats.ble_has_muted
+            || self.audio_controls.is_device_ready() != self.stats.audio_device_ready
         {
             self.needs_redraw = true;
         }

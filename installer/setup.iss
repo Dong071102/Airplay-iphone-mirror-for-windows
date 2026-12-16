@@ -1,6 +1,6 @@
 ; Inno Setup 6 Installer Script for AirPlay Mirroring (Windows 11 x64)
 #define MyAppName "AirPlay Mirroring"
-#define MyAppVersion "2.0.3"
+#define MyAppVersion "2.0.4"
 #define MyAppPublisher "AirPlay Mirroring"
 #define MyAppExeName "airplay-win.exe"
 
@@ -14,7 +14,6 @@ DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\dist
 OutputBaseFilename=AirPlayMirroring-Setup-{#MyAppVersion}
 SetupIconFile=..\assets\app.ico
@@ -41,9 +40,10 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFile
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"; Tasks: desktopicon
 
 [Run]
-; Automatically register Windows Firewall inbound rule on ALL profiles (Private, Domain, and Public Wi-Fi)
-Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""AirPlay Mirroring"""; Flags: runhidden; Check: IsAdminInstallMode
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""AirPlay Mirroring"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes profile=any"; Flags: runhidden; Check: IsAdminInstallMode
+; Automatically register Windows Firewall inbound TCP & UDP rules on ALL profiles (Private, Domain, and Public Wi-Fi)
+Filename: "netsh"; Parameters: "advfirewall firewall delete rule name=""AirPlay Mirroring"""; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""AirPlay Mirroring"" dir=in action=allow protocol=TCP program=""{app}\{#MyAppExeName}"" enable=yes profile=any"; Flags: runhidden
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""AirPlay Mirroring"" dir=in action=allow protocol=UDP program=""{app}\{#MyAppExeName}"" enable=yes profile=any"; Flags: runhidden
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]

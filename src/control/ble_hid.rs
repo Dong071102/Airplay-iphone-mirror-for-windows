@@ -15,7 +15,7 @@ use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattSubscribedClient, GattWriteRequest, GattWriteRequestedEventArgs,
 };
 use windows::Devices::Bluetooth::{
-    BluetoothError, BluetoothLEDevice, BluetoothLEPreferredConnectionParameters,
+    BluetoothAdapter, BluetoothError, BluetoothLEDevice, BluetoothLEPreferredConnectionParameters,
     BluetoothLEPreferredConnectionParametersRequest,
 };
 use windows::Foundation::{AsyncOperationCompletedHandler, AsyncStatus, TypedEventHandler};
@@ -177,6 +177,7 @@ pub struct BleHidController {
     mouse_clients: Arc<AtomicUsize>,
     keyboard_clients: Arc<AtomicUsize>,
     connected_names: Arc<Mutex<String>>,
+    diagnostic_note: Arc<Mutex<String>>,
     available: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
     pairing_until: Arc<Mutex<Option<Instant>>>,
@@ -193,6 +194,7 @@ impl BleHidController {
         let mouse_clients = Arc::new(AtomicUsize::new(0));
         let keyboard_clients = Arc::new(AtomicUsize::new(0));
         let connected_names = Arc::new(Mutex::new(String::new()));
+        let diagnostic_note = Arc::new(Mutex::new(String::new()));
         let available = Arc::new(AtomicBool::new(false));
         let enabled = Arc::new(AtomicBool::new(initial_enabled));
         let pairing_until = Arc::new(Mutex::new(None));
@@ -206,6 +208,7 @@ impl BleHidController {
         let mouse_bg = mouse_clients.clone();
         let kbd_bg = keyboard_clients.clone();
         let names_bg = connected_names.clone();
+        let diag_bg = diagnostic_note.clone();
         let avail_bg = available.clone();
         let en_bg = enabled.clone();
         let pair_bg = pairing_until.clone();
@@ -218,10 +221,10 @@ impl BleHidController {
             .name("ble-hid".into())
             .spawn(move || {
                 if let Err(err) = run_ble_hid_worker(
-                    q_bg, sub_bg, mouse_bg, kbd_bg, names_bg, avail_bg, en_bg, pair_bg, disc_bg,
-                    reconn_bg, muted_bg, run_bg,
+                    q_bg, sub_bg, mouse_bg, kbd_bg, names_bg, diag_bg, avail_bg, en_bg, pair_bg,
+                    disc_bg, reconn_bg, muted_bg, run_bg,
                 ) {
-                    warn!(%err, "BLE HID 0x1812 peripheral unavailable");
+                    warn!(%err, "BLE HID 0x1812 peripheral exited");
                 }
             });
 
@@ -231,6 +234,7 @@ impl BleHidController {
             mouse_clients,
             keyboard_clients,
             connected_names,
+            diagnostic_note,
             available,
             enabled,
             pairing_until,
@@ -239,6 +243,13 @@ impl BleHidController {
             muted_ids,
             running,
         }
+    }
+
+    pub fn diagnostic_note(&self) -> String {
+        self.diagnostic_note
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Disconnects all currently active BLE HID device sessions and temporarily ignores them
@@ -569,22 +580,45 @@ struct HostedBleHidServices {
     _aux_chars: Vec<GattLocalCharacteristic>,
 }
 
+fn diagnose_bluetooth_adapter() -> std::result::Result<(), String> {
+    let Ok(op) = BluetoothAdapter::GetDefaultAsync() else {
+        return Err("Máy tính này không có phần cứng Bluetooth (cần gắn USB Bluetooth 5.0+).".into());
+    };
+    let Ok(adapter) = op.get() else {
+        return Err("Máy tính này không có phần cứng Bluetooth (cần gắn USB Bluetooth 5.0+).".into());
+    };
+    if !adapter.IsLowEnergySupported().unwrap_or(false) {
+        return Err(
+            "Card Bluetooth trên máy này quá cũ (không hỗ trợ Bluetooth Low Energy) — cần gắn USB Bluetooth 5.0+."
+                .into(),
+        );
+    }
+    if !adapter.IsPeripheralRoleSupported().unwrap_or(false) {
+        return Err(
+            "Card Bluetooth trên máy này không hỗ trợ chế độ BLE Peripheral (HID Server) — cần gắn USB Bluetooth 5.0+."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 fn build_ble_hid_services() -> Result<HostedBleHidServices> {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
-    // Primary HID Service (0x1812) ONLY:
-    // Note: Realtek RTL8761B USB Bluetooth 5.0 adapters have a single legacy BLE advertising slot.
-    // Advertising a separate Battery Service (0x180F) simultaneously triggers transient
-    // GattServiceProviderAdvertisementStatus::Aborted (3) and can prevent iPad from discovering 0x1812!
     let hid_uuid = GattServiceUuids::HumanInterfaceDevice()?;
     let provider_res = GattServiceProvider::CreateAsync(hid_uuid)?.get()?;
-    if provider_res.Error()? != BluetoothError::Success {
-        return Err(anyhow!(
-            "GattServiceProvider(0x1812) failed with {:?}",
-            provider_res.Error()?
-        ));
+    let bt_err = provider_res.Error()?;
+    if bt_err != BluetoothError::Success {
+        let human = if bt_err == BluetoothError::RadioNotAvailable {
+            "Bluetooth Windows đang tắt — hãy bật Bluetooth (app sẽ tự kết nối ngay)."
+        } else if bt_err == BluetoothError::NotSupported {
+            "Driver Bluetooth của máy không hỗ trợ BLE GATT Server (cần cập nhật driver hoặc gắn USB Bluetooth 5.0+)."
+        } else {
+            "Không thể khởi tạo dịch vụ BLE HID trên adapter Bluetooth hiện tại."
+        };
+        return Err(anyhow!("{human} ({bt_err:?})"));
     }
     let hid_provider = provider_res.ServiceProvider()?;
     let service = hid_provider.Service()?;
@@ -626,22 +660,22 @@ fn build_ble_hid_services() -> Result<HostedBleHidServices> {
     attach_validated_write_handler(&proto_char, 1)?;
     aux_chars.push(proto_char);
 
-    // 2d. Boot Keyboard & Boot Mouse Characteristics (satisfies Bluetooth HIDS 1.0 Condition C.1/C.2/C.3)
-    aux_chars.push(create_boot_input_char(
-        &service,
-        GattCharacteristicUuids::BootKeyboardInputReport()?,
-        &[0u8; 8],
-    )?);
-    aux_chars.push(create_boot_output_char(
-        &service,
-        GattCharacteristicUuids::BootKeyboardOutputReport()?,
-        &[0u8; 1],
-    )?);
-    aux_chars.push(create_boot_input_char(
-        &service,
-        GattCharacteristicUuids::BootMouseInputReport()?,
-        &[0u8; 4],
-    )?);
+    // 2d. Boot Keyboard & Boot Mouse Characteristics (best-effort so older Win10 BT stacks never fail)
+    if let Ok(uuid) = GattCharacteristicUuids::BootKeyboardInputReport() {
+        if let Ok(ch) = create_boot_input_char(&service, uuid, &[0u8; 8]) {
+            aux_chars.push(ch);
+        }
+    }
+    if let Ok(uuid) = GattCharacteristicUuids::BootKeyboardOutputReport() {
+        if let Ok(ch) = create_boot_output_char(&service, uuid, &[0u8; 1]) {
+            aux_chars.push(ch);
+        }
+    }
+    if let Ok(uuid) = GattCharacteristicUuids::BootMouseInputReport() {
+        if let Ok(ch) = create_boot_input_char(&service, uuid, &[0u8; 4]) {
+            aux_chars.push(ch);
+        }
+    }
 
     // 2e. HID Control Point (0x2A4C): WriteWithoutResponse (Plain per HIDS spec for WriteWithoutResponse)
     let ctrl_params = GattLocalCharacteristicParameters::new()?;
@@ -844,6 +878,7 @@ fn run_ble_hid_worker(
     mouse_clients: Arc<AtomicUsize>,
     keyboard_clients: Arc<AtomicUsize>,
     connected_names: Arc<Mutex<String>>,
+    diagnostic_note: Arc<Mutex<String>>,
     available: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
     pairing_until: Arc<Mutex<Option<Instant>>>,
@@ -853,12 +888,51 @@ fn run_ble_hid_worker(
     running: Arc<AtomicBool>,
 ) -> Result<()> {
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-        // Switch Windows kernel timer resolution from 15.625ms -> 1.0ms so Condvar pacing wakes on the exact millisecond!
         let _ = timeBeginPeriod(1);
     }
 
-    let hosted = build_ble_hid_services()?;
+    // Retry every 2.5s until Bluetooth hardware/radio is available (supports turning BT ON or plugging in a USB BT 5.0 dongle live!)
+    let mut logged_diag = String::new();
+    let hosted = loop {
+        if !running.load(Ordering::Relaxed) {
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+            return Ok(());
+        }
+        let attempt = match diagnose_bluetooth_adapter() {
+            Ok(()) => build_ble_hid_services().map_err(|e| e.to_string()),
+            Err(msg) => Err(msg),
+        };
+        match attempt {
+            Ok(h) => {
+                if let Ok(mut g) = diagnostic_note.lock() {
+                    g.clear();
+                }
+                break h;
+            }
+            Err(msg) => {
+                if msg != logged_diag {
+                    warn!(reason = %msg, "BLE HID waiting for compatible Bluetooth adapter/radio");
+                    logged_diag = msg.clone();
+                }
+                if let Ok(mut g) = diagnostic_note.lock() {
+                    *g = msg;
+                }
+                for _ in 0..25 {
+                    if !running.load(Ordering::Relaxed) {
+                        unsafe {
+                            let _ = timeEndPeriod(1);
+                        }
+                        return Ok(());
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    };
 
     let subs_dirty = Arc::new(AtomicBool::new(true));
     for ch in [&hosted.mouse_char, &hosted.kbd_char, &hosted.consumer_char] {
@@ -897,12 +971,27 @@ fn run_ble_hid_worker(
         Ok(())
     };
 
+    let mut quiet_adv_supported = true;
     let mut is_adv_started = false;
     let mut is_discoverable = false;
     if enabled.load(Ordering::Acquire) {
-        start_adv(false)?;
-        is_adv_started = true;
-        info!("BLE HID 0x1812 attached to native Windows Bluetooth (quiet mode)");
+        match start_adv(false) {
+            Ok(()) => {
+                is_adv_started = true;
+                is_discoverable = false;
+                info!("BLE HID 0x1812 attached to native Windows Bluetooth (quiet mode)");
+            }
+            Err(err) => {
+                // Older Windows 10 / BT 4.x drivers reject IsConnectable(true) + IsDiscoverable(false):
+                // automatically fall back to standard discoverable BLE advertising instead of failing!
+                warn!(%err, "Quiet BLE advertising unsupported on this driver; falling back to standard discoverable mode");
+                quiet_adv_supported = false;
+                if start_adv(true).is_ok() {
+                    is_adv_started = true;
+                    is_discoverable = true;
+                }
+            }
+        }
     }
     available.store(true, Ordering::Relaxed);
 
@@ -944,14 +1033,18 @@ fn run_ble_hid_worker(
 
         let want_enabled = enabled.load(Ordering::Acquire);
         let want_discoverable = if want_enabled {
-            let mut g = pairing_until.lock().unwrap();
-            match *g {
-                Some(until) if Instant::now() < until => true,
-                Some(_) => {
-                    *g = None;
-                    false
+            if !quiet_adv_supported {
+                true
+            } else {
+                let mut g = pairing_until.lock().unwrap();
+                match *g {
+                    Some(until) if Instant::now() < until => true,
+                    Some(_) => {
+                        *g = None;
+                        false
+                    }
+                    None => false,
                 }
-                None => false,
             }
         } else {
             false
@@ -987,6 +1080,11 @@ fn run_ble_hid_worker(
                     discoverable = is_discoverable,
                     "BLE HID 0x1812 advertising mode updated"
                 );
+            } else if !want_discoverable && start_adv(true).is_ok() {
+                quiet_adv_supported = false;
+                is_adv_started = true;
+                is_discoverable = true;
+                subs_dirty.store(true, Ordering::Release);
             }
         }
 

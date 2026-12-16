@@ -97,6 +97,8 @@ pub struct StreamStats {
     pub ble_pairing_secs: u32,
     pub ble_has_muted: bool,
     pub ble_device_names: String,
+    pub ble_diagnostic: String,
+    pub audio_device_ready: bool,
     pub cursor_captured: bool,
     pub is_fullscreen: bool,
     pub fullscreen_video_overlaps_sidebar: bool,
@@ -725,8 +727,13 @@ impl SettingsUi {
                 .color(Color32::from_rgb(154, 165, 184)),
             );
         } else {
+            let msg = if stats.ble_diagnostic.is_empty() {
+                "Bluetooth HID chưa khả dụng."
+            } else {
+                stats.ble_diagnostic.as_str()
+            };
             ui.label(
-                RichText::new("Bluetooth HID chưa khả dụng.")
+                RichText::new(msg)
                     .size(11.5)
                     .color(Color32::from_rgb(248, 113, 113)),
             );
@@ -913,6 +920,15 @@ impl SettingsUi {
                 ui.label(format!("{:.0}%", cfg.audio_volume * 100.0));
             });
         });
+        if cfg.audio_enabled && !stats.audio_device_ready {
+            ui.label(
+                RichText::new(
+                    "Chưa tìm thấy loa / tai nghe trên Windows (cắm loa hoặc tai nghe sẽ tự phát).",
+                )
+                .size(11.0)
+                .color(Color32::from_rgb(250, 204, 21)),
+            );
+        }
 
         ui.horizontal(|ui| {
             if ui

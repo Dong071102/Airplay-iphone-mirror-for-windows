@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.4 (2026-12-11)
+- **Tương thích Âm thanh & Bluetooth trên các máy cấu hình cũ / Windows 10 (i3, 8GB RAM, driver OEM cũ)**:
+  - **Engine WASAPI 4 tầng + Resampler nội bộ (`src/audio/output.rs`)**: Khởi tạo trực tiếp theo định dạng gốc của bộ trộn Windows `GetMixFormat()` (`48kHz / 44.1kHz / 96kHz`, `32-bit Float / 16-bit / 32-bit PCM`, đa kênh) và tự động fallback từ `EVENTCALLBACK` sang chế độ Polling khi gặp driver Realtek/Intel/HDMI cũ trên Windows 10 từ chối `EVENTCALLBACK + AUTOCONVERTPCM`. Hỗ trợ tự nhận lại loa/tai nghe khi cắm nóng (hot-plug).
+  - **Bắt buộc mở cả TCP + UDP Firewall trong bộ cài (`installer/setup.iss`)**: Loại bỏ tùy chọn cài non-admin bỏ sót rule Firewall khiến gói **UDP Audio RTP** bị chặn trên Wi-Fi Public.
+  - **Tương thích driver Bluetooth cũ & Chẩn đoán phần cứng trực tiếp (`src/control/ble_hid.rs`)**: Tự động fallback từ quảng bá ẩn (`IsDiscoverable = false`) sang quảng bá chuẩn khi driver BT 4.x cũ không hỗ trợ; chuyển Boot characteristics sang không bắt buộc; tự thử lại mỗi 2.5s khi bật Bluetooth hoặc cắm USB Bluetooth 5.0; và hiển thị rõ nguyên nhân nếu máy không có phần cứng Bluetooth hoặc card BT đời cũ thiếu BLE Peripheral Role.
+
 ## v2.0.3 (2026-12-11)
 - **Tự động thu gọn thanh menu thành nút `⠿` khi màn hình Fullscreen chạm tới thanh menu**:
   - Khi ở chế độ Toàn màn hình mà hình ảnh phản chiếu (xoay ngang hoặc phóng to) chạm vào vùng thanh menu bên phải, thanh menu tự động thu gọn thành nút chấm **`⠿`** nhỏ gọn ở góc trên bên phải để không che nội dung.
