@@ -48,6 +48,7 @@ pub trait MediaHooks: Send + Sync + 'static {
         keys: StreamKeys,
     );
     fn on_audio_teardown(&self, session_id: u64);
+    fn on_video_teardown(&self, session_id: u64);
     fn on_teardown(&self, session_id: u64);
 }
 
@@ -269,20 +270,25 @@ async fn handle_connection(
             }
             ("TEARDOWN", _) => {
                 let teardown_types = parse_teardown_stream_types(&req.body);
-                let is_audio_only = !teardown_types.is_empty() && !teardown_types.contains(&110);
+                let is_stream_level = !teardown_types.is_empty();
                 info!(
                     session_id = state.session_id,
                     stream_types = ?teardown_types,
-                    audio_only = is_audio_only,
+                    stream_level = is_stream_level,
                     "Processing RTSP TEARDOWN"
                 );
 
-                if is_audio_only {
-                    if let Some(h) = state.audio_ctrl_task.take() {
-                        h.abort();
+                if is_stream_level {
+                    if teardown_types.contains(&96) {
+                        if let Some(h) = state.audio_ctrl_task.take() {
+                            h.abort();
+                        }
+                        if state.session_id > 0 {
+                            hooks.on_audio_teardown(state.session_id);
+                        }
                     }
-                    if state.session_id > 0 {
-                        hooks.on_audio_teardown(state.session_id);
+                    if teardown_types.contains(&110) && state.session_id > 0 {
+                        hooks.on_video_teardown(state.session_id);
                     }
                     ("200 OK", None, Vec::new())
                 } else {

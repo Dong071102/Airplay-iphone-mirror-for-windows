@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.6 (2026-12-16)
+- **Sửa lỗi treo màn hình / đứng hình khi điện thoại tắt màn hình rồi bật lại (`src/main.rs`, `src/protocol/rtsp.rs`)**:
+  - Giữ nguyên bộ giải mã phần cứng D3D11 H.264 và bộ nhớ tham chiếu (DPB) khi nhận gói cấu hình wake-up (`0x16`) cùng phiên và cùng độ phân giải — không gọi `flush()` hay tạo lại MFT và không khóa chờ IDR, giúp giải mã tức thì các P-frame nối tiếp mà iOS gửi sau khi mở khóa màn hình.
+  - Bổ sung cơ chế fallback không chờ IDR vô hạn và watchdog tự phục hồi MFT nếu bị kẹt.
+  - Xử lý `TEARDOWN` cấp luồng cho cả video (`type: 110`) và audio (`type: 96`) mà vẫn giữ phiên RTSP sống để iOS tự nối lại luồng khi thức dậy.
+
 ## v2.0.5 (2026-12-16)
 - **Sửa lỗi tự động ngắt kết nối AirPlay sau ~5 giây khi iOS đóng luồng âm thanh (`src/protocol/rtsp.rs`, `src/main.rs`)**:
   - Phân tích body binary plist của gói RTSP `TEARDOWN` (`parse_teardown_stream_types`) để phân biệt giữa **đóng riêng luồng âm thanh** (`streams: [{ type: 96 }]`) và **đóng toàn phiên / luồng video** (`type: 110` hoặc body rỗng).

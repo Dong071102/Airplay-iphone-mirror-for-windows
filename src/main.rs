@@ -117,6 +117,11 @@ impl MediaHooks for AppMediaHooks {
         }
     }
 
+    fn on_video_teardown(&self, session_id: u64) {
+        let _ = self.video_tx.send(VideoPacket::Disconnected { session_id });
+        info!(session_id, "AirPlay video stream torn down (RTSP session kept alive)");
+    }
+
     fn on_teardown(&self, session_id: u64) {
         self.on_audio_teardown(session_id);
         let _ = self.video_tx.send(VideoPacket::Disconnected { session_id });
@@ -139,9 +144,15 @@ fn spawn_nvdec_decoder_thread(
             }
             let mut decoder: Option<HardwareVideoDecoder> = None;
             let mut current_session_id: u64 = 0;
-            // Strict IDR keyframe gate: after any session start, rotation, or sleep/wake flush,
-            // never feed P-frames until an IDR keyframe arrives (prevents dark/ghostly torn frames!).
+            let mut last_codec = crate::video::receiver::VideoCodec::H264;
+            let mut last_dims: (u32, u32) = (0, 0);
+            let mut last_sps_pps: Option<Vec<u8>> = None;
+            // Strict IDR keyframe gate: after any session start, rotation, or sleep/wake config,
+            // wait for an IDR keyframe before feeding P-frames (with a bounded fallback so non-IDR
+            // intra-refresh streams never freeze permanently).
             let mut awaiting_idr = true;
+            let mut skipped_non_idr: u32 = 0;
+            let mut empty_output_streak: u32 = 0;
 
             while let Ok(first_pkt) = video_rx.recv() {
                 let mut newest_frame: Option<DecodedGpuFrame> = None;
@@ -154,15 +165,18 @@ fn spawn_nvdec_decoder_thread(
                         VideoPacket::Config {
                             session_id,
                             codec,
-                            annex_b: _,
+                            annex_b,
                             width,
                             height,
                         } => {
                             if session_id >= current_session_id {
                                 let is_new_session = session_id > current_session_id;
                                 current_session_id = session_id;
-                                awaiting_idr = true;
-
+                                last_codec = codec;
+                                last_dims = (width, height);
+                                if !annex_b.is_empty() {
+                                    last_sps_pps = Some(annex_b);
+                                }
                                 if let Ok(mut out) = shared_out.lock() {
                                     out.connected = true;
                                     if is_new_session {
@@ -176,6 +190,9 @@ fn spawn_nvdec_decoder_thread(
                                 };
 
                                 if needs_recreate {
+                                    awaiting_idr = true;
+                                    skipped_non_idr = 0;
+                                    empty_output_streak = 0;
                                     decoder = None;
                                     match HardwareVideoDecoder::new(&d3d_device, codec, width, height) {
                                         Ok(dec) => decoder = Some(dec),
@@ -183,8 +200,18 @@ fn spawn_nvdec_decoder_thread(
                                             warn!(%err, "Failed to initialize NVDEC HardwareVideoDecoder")
                                         }
                                     }
-                                } else if let Some(dec) = decoder.as_mut() {
-                                    dec.flush();
+                                } else {
+                                    // Same session & same dimensions (e.g. phone screen sleep -> wake 0x16):
+                                    // Do NOT flush or recreate the MFT and do NOT wait for IDR!
+                                    // iOS resumes after wake-up with non-IDR P-frames referencing the existing DPB;
+                                    // flushing/recreating wipes the DPB and makes CMSH264DecoderMFT drop all frames.
+                                    empty_output_streak = 0;
+                                    info!(
+                                        session_id,
+                                        width,
+                                        height,
+                                        "Keeping primed hardware video decoder across same-size config/wake"
+                                    );
                                 }
                                 wake_needed = true;
                             }
@@ -201,33 +228,105 @@ fn spawn_nvdec_decoder_thread(
                                 if session_id > current_session_id {
                                     current_session_id = session_id;
                                     awaiting_idr = true;
+                                    skipped_non_idr = 0;
                                 }
+                                let mut forced_resume = false;
                                 let can_decode = if awaiting_idr {
                                     if is_idr {
                                         awaiting_idr = false;
+                                        skipped_non_idr = 0;
                                         true
                                     } else {
-                                        false
+                                        skipped_non_idr += 1;
+                                        if skipped_non_idr >= 10 {
+                                            warn!(
+                                                session_id,
+                                                skipped_non_idr,
+                                                "No IDR received after config/wake; resuming decode on non-IDR frame"
+                                            );
+                                            awaiting_idr = false;
+                                            skipped_non_idr = 0;
+                                            forced_resume = true;
+                                            true
+                                        } else {
+                                            false
+                                        }
                                     }
                                 } else {
                                     true
                                 };
 
                                 if can_decode {
+                                    if decoder.is_none() && width > 0 && height > 0 {
+                                        if let Ok(dec) =
+                                            HardwareVideoDecoder::new(&d3d_device, last_codec, width, height)
+                                        {
+                                            decoder = Some(dec);
+                                        }
+                                    }
                                     if let Some(dec) = decoder.as_mut() {
                                         dec.set_visible_size(width, height);
-                                        match dec.decode(&annex_b, pts_100ns) {
+                                        let feed_buf: Vec<u8>;
+                                        let input_slice: &[u8] = if forced_resume {
+                                            if let Some(sps) = &last_sps_pps {
+                                                feed_buf = [sps.as_slice(), annex_b.as_slice()].concat();
+                                                &feed_buf
+                                            } else {
+                                                &annex_b
+                                            }
+                                        } else {
+                                            &annex_b
+                                        };
+                                        match dec.decode(input_slice, pts_100ns) {
                                             Ok(mut frames) => {
                                                 if let Some(newest) = frames.pop() {
+                                                    empty_output_streak = 0;
                                                     decoded_inc += (frames.len() + 1) as u64;
                                                     newest_frame = Some(newest);
                                                     wake_needed = true;
+                                                } else {
+                                                    empty_output_streak += 1;
+                                                    if empty_output_streak >= 60 {
+                                                        warn!(
+                                                            session_id,
+                                                            empty_output_streak,
+                                                            "Hardware video decoder stalled with 0 output frames; recreating MFT"
+                                                        );
+                                                        empty_output_streak = 0;
+                                                        let (rw, rh) = if width > 0 && height > 0 {
+                                                            (width, height)
+                                                        } else {
+                                                            last_dims
+                                                        };
+                                                        decoder = HardwareVideoDecoder::new(
+                                                            &d3d_device,
+                                                            last_codec,
+                                                            rw,
+                                                            rh,
+                                                        )
+                                                        .ok();
+                                                        awaiting_idr = true;
+                                                        skipped_non_idr = 0;
+                                                    }
                                                 }
                                             }
                                             Err(err) => {
-                                                warn!(%err, "Hardware video decode error; waiting for next IDR");
-                                                dec.flush();
+                                                warn!(%err, "Hardware video decode error; recreating MFT");
+                                                empty_output_streak = 0;
+                                                let (rw, rh) = if width > 0 && height > 0 {
+                                                    (width, height)
+                                                } else {
+                                                    last_dims
+                                                };
+                                                decoder = HardwareVideoDecoder::new(
+                                                    &d3d_device,
+                                                    last_codec,
+                                                    rw,
+                                                    rh,
+                                                )
+                                                .ok();
                                                 awaiting_idr = true;
+                                                skipped_non_idr = 0;
                                             }
                                         }
                                     }
@@ -236,11 +335,10 @@ fn spawn_nvdec_decoder_thread(
                         }
                         VideoPacket::Disconnected { session_id } => {
                             if session_id == current_session_id {
-                                if let Some(dec) = decoder.as_mut() {
-                                    dec.flush();
-                                }
                                 decoder = None;
                                 awaiting_idr = true;
+                                skipped_non_idr = 0;
+                                empty_output_streak = 0;
                                 newest_frame = None;
                                 if let Ok(mut out) = shared_out.lock() {
                                     out.connected = false;
