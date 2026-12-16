@@ -1,5 +1,11 @@
 # Changelog
 
+## v2.0.5 (2026-12-16)
+- **Sửa lỗi tự động ngắt kết nối AirPlay sau ~5 giây khi iOS đóng luồng âm thanh (`src/protocol/rtsp.rs`, `src/main.rs`)**:
+  - Phân tích body binary plist của gói RTSP `TEARDOWN` (`parse_teardown_stream_types`) để phân biệt giữa **đóng riêng luồng âm thanh** (`streams: [{ type: 96 }]`) và **đóng toàn phiên / luồng video** (`type: 110` hoặc body rỗng).
+  - Khi iOS gửi `TEARDOWN` chỉ để đóng luồng Audio lúc rảnh (thường sau ~2.4s không có tiếng), app chỉ dừng luồng audio (`on_audio_teardown`) và giữ nguyên phiên RTSP + Video thay vì ngắt toàn bộ kết nối.
+  - Quản lý và dọn gọn task UDP `controlPort` của luồng audio trong `SessionState`, đồng thời tránh gọi trùng `on_teardown` 2 lần khi kết thúc phiên.
+
 ## v2.0.4 (2026-12-11)
 - **Tương thích Âm thanh & Bluetooth trên các máy cấu hình cũ / Windows 10 (i3, 8GB RAM, driver OEM cũ)**:
   - **Engine WASAPI 4 tầng + Resampler nội bộ (`src/audio/output.rs`)**: Khởi tạo trực tiếp theo định dạng gốc của bộ trộn Windows `GetMixFormat()` (`48kHz / 44.1kHz / 96kHz`, `32-bit Float / 16-bit / 32-bit PCM`, đa kênh) và tự động fallback từ `EVENTCALLBACK` sang chế độ Polling khi gặp driver Realtek/Intel/HDMI cũ trên Windows 10 từ chối `EVENTCALLBACK + AUTOCONVERTPCM`. Hỗ trợ tự nhận lại loa/tai nghe khi cắm nóng (hot-plug).

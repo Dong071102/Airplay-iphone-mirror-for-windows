@@ -103,7 +103,7 @@ impl MediaHooks for AppMediaHooks {
         }
     }
 
-    fn on_teardown(&self, session_id: u64) {
+    fn on_audio_teardown(&self, session_id: u64) {
         if self.active_audio_session.load(Ordering::Relaxed) == session_id {
             if let Ok(mut guard) = self.audio_task.lock() {
                 if let Some(old) = guard.take() {
@@ -113,7 +113,12 @@ impl MediaHooks for AppMediaHooks {
             if let Some(player) = &self.audio_player {
                 player.clear();
             }
+            info!(session_id, "AirPlay audio stream torn down (video kept active)");
         }
+    }
+
+    fn on_teardown(&self, session_id: u64) {
+        self.on_audio_teardown(session_id);
         let _ = self.video_tx.send(VideoPacket::Disconnected { session_id });
         info!(session_id, "AirPlay session torn down");
     }

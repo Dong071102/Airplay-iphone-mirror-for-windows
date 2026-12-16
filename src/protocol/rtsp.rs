@@ -47,6 +47,7 @@ pub trait MediaHooks: Send + Sync + 'static {
         spf: u64,
         keys: StreamKeys,
     );
+    fn on_audio_teardown(&self, session_id: u64);
     fn on_teardown(&self, session_id: u64);
 }
 
@@ -149,6 +150,7 @@ struct SessionState {
     aes_iv: Option<[u8; 16]>,
     timing_task: Option<JoinHandle<()>>,
     event_task: Option<JoinHandle<()>>,
+    audio_ctrl_task: Option<JoinHandle<()>>,
 }
 
 impl Drop for SessionState {
@@ -157,6 +159,9 @@ impl Drop for SessionState {
             h.abort();
         }
         if let Some(h) = self.event_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.audio_ctrl_task.take() {
             h.abort();
         }
     }
@@ -180,8 +185,10 @@ async fn handle_connection(
         aes_iv: None,
         timing_task: None,
         event_task: None,
+        audio_ctrl_task: None,
     };
 
+    let mut session_torn_down = false;
     let mut read_buf = Vec::with_capacity(8192);
     loop {
         // If this connection already established an active streaming session (`session_id > 0`)
@@ -261,20 +268,40 @@ async fn handle_connection(
                 ("200 OK", None, Vec::new())
             }
             ("TEARDOWN", _) => {
-                if state.session_id > 0 {
-                    hooks.on_teardown(state.session_id);
+                let teardown_types = parse_teardown_stream_types(&req.body);
+                let is_audio_only = !teardown_types.is_empty() && !teardown_types.contains(&110);
+                info!(
+                    session_id = state.session_id,
+                    stream_types = ?teardown_types,
+                    audio_only = is_audio_only,
+                    "Processing RTSP TEARDOWN"
+                );
+
+                if is_audio_only {
+                    if let Some(h) = state.audio_ctrl_task.take() {
+                        h.abort();
+                    }
+                    if state.session_id > 0 {
+                        hooks.on_audio_teardown(state.session_id);
+                    }
+                    ("200 OK", None, Vec::new())
+                } else {
+                    if state.session_id > 0 {
+                        hooks.on_teardown(state.session_id);
+                        session_torn_down = true;
+                    }
+                    write_rtsp_response(
+                        &mut stream,
+                        &req.protocol,
+                        "200 OK",
+                        &cseq,
+                        None,
+                        &extra_headers,
+                        &[],
+                    )
+                    .await?;
+                    break;
                 }
-                write_rtsp_response(
-                    &mut stream,
-                    &req.protocol,
-                    "200 OK",
-                    &cseq,
-                    None,
-                    &extra_headers,
-                    &[],
-                )
-                .await?;
-                break;
             }
             _ => {
                 debug!(method = %req.method, uri = %req.uri, "Unhandled RTSP route, returning 200 OK");
@@ -294,7 +321,10 @@ async fn handle_connection(
         .await?;
     }
 
-    if state.session_id > 0 && *active_session_rx.borrow() == state.session_id {
+    if !session_torn_down
+        && state.session_id > 0
+        && *active_session_rx.borrow() == state.session_id
+    {
         hooks.on_teardown(state.session_id);
     }
 
@@ -454,10 +484,13 @@ async fn handle_setup(
                         "Audio RTP stream SETUP negotiated"
                     );
 
-                    tokio::spawn(async move {
+                    let ctrl_handle = tokio::spawn(async move {
                         let mut buf = [0u8; 512];
                         while ctrl_sock.recv_from(&mut buf).await.is_ok() {}
                     });
+                    if let Some(old) = state.audio_ctrl_task.replace(ctrl_handle) {
+                        old.abort();
+                    }
 
                     hooks.on_audio_stream(state.session_id, data_sock, ct, spf, keys);
 
@@ -674,6 +707,35 @@ fn find_crlf_crlf(data: &[u8]) -> Option<usize> {
     data.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+/// Extracts stream `type` values (e.g. `96` = audio, `110` = video) from a binary-plist `TEARDOWN` body.
+/// Returns an empty vector for session-level teardowns (empty body or no `streams` key).
+fn parse_teardown_stream_types(body: &[u8]) -> Vec<u64> {
+    if body.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = Value::from_reader(Cursor::new(body)) else {
+        return Vec::new();
+    };
+    let Some(streams) = val
+        .as_dictionary()
+        .and_then(|d| d.get("streams"))
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    streams
+        .iter()
+        .filter_map(|item| {
+            item.as_dictionary()
+                .and_then(|d| d.get("type"))
+                .and_then(|v| {
+                    v.as_unsigned_integer()
+                        .or_else(|| v.as_signed_integer().map(|i| i as u64))
+                })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -711,5 +773,24 @@ mod tests {
             })
             .unwrap();
         assert_eq!(parsed, raw_id);
+    }
+
+    #[test]
+    fn parse_teardown_distinguishes_audio_only_vs_session_teardown() {
+        assert!(parse_teardown_stream_types(&[]).is_empty());
+
+        let mut s96 = Dictionary::new();
+        s96.insert("type".into(), Value::Integer(96.into()));
+        let mut root = Dictionary::new();
+        root.insert("streams".into(), Value::Array(vec![Value::Dictionary(s96)]));
+        let body = encode_binary_plist(&Value::Dictionary(root)).unwrap();
+        assert_eq!(parse_teardown_stream_types(&body), vec![96]);
+
+        let mut s110 = Dictionary::new();
+        s110.insert("type".into(), Value::Integer(110.into()));
+        let mut root2 = Dictionary::new();
+        root2.insert("streams".into(), Value::Array(vec![Value::Dictionary(s110)]));
+        let body2 = encode_binary_plist(&Value::Dictionary(root2)).unwrap();
+        assert_eq!(parse_teardown_stream_types(&body2), vec![110]);
     }
 }
